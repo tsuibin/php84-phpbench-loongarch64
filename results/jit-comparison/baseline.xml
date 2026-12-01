@@ -1,0 +1,151 @@
+<?xml version="1.0"?>
+<phpbench xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="1.0.0+no-version-set">
+  <suite tag="" context="" date="2026-12-01T18:36:56+00:00" config-path="" uuid="13529512e23ab3fdea6b1868400c1b3dadc5a462">
+    <env>
+      <uname>
+        <value name="os" type="string">Linux</value>
+        <value name="host" type="string">localhost.localdomain</value>
+        <value name="release" type="string">6.6.52-1.12.lns23.loongarch64</value>
+        <value name="version" type="string">#1 SMP Thu Jul 23 08:47:24 UTC 2026</value>
+        <value name="machine" type="string">loongarch64</value>
+      </uname>
+      <php>
+        <value name="xdebug" type="boolean"></value>
+        <value name="version" type="string">8.4.28</value>
+        <value name="ini" type="boolean"></value>
+        <value name="extensions" type="string">Core, date, libxml, openssl, pcre, dom, filter, hash, iconv, json, standard, SPL, Phar, random, Reflection, tokenizer</value>
+      </php>
+      <opcache>
+        <value name="extension_loaded" type="boolean"></value>
+        <value name="enabled" type="boolean"></value>
+      </opcache>
+      <unix-sysload>
+        <value name="l1" type="double">5.5009765625</value>
+        <value name="l5" type="double">8.87255859375</value>
+        <value name="l15" type="double">7.05224609375</value>
+      </unix-sysload>
+      <sampler>
+        <value name="nothing" type="double">0.077962875366211</value>
+        <value name="md5" type="double">1.6860961914062</value>
+        <value name="file_rw" type="double">0.90599060058594</value>
+      </sampler>
+    </env>
+    <benchmark class="\PhpBench\JitCompare\JitCompareBench">
+      <subject name="benchStringConcat">
+        <executor name="remote">
+          <parameter name="php_config" type="collection"/>
+          <parameter name="safe_parameters" value="1" type="boolean"/>
+          <parameter name="executor" value="remote" type="string"/>
+        </executor>
+        <variant sleep="0" output-time-unit="microseconds" output-time-precision="" output-mode="time" revs="2000" warmup="1" retry-threshold="">
+          <parameter-set name=""/>
+          <iteration time-net="155847" time-revs="2000" time-avg="77.9235" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="0.64216484100743" comp-deviation="14.603157328125"/>
+          <iteration time-net="157007" time-revs="2000" time-avg="78.5035" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="0.67967560287225" comp-deviation="15.456171261666"/>
+          <iteration time-net="124382" time-revs="2000" time-avg="62.191" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="-0.37531457457568" comp-deviation="-8.5348456191852"/>
+          <iteration time-net="162477" time-revs="2000" time-avg="81.2385" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="0.85655824718306" comp-deviation="19.478573172418"/>
+          <iteration time-net="80229" time-revs="2000" time-avg="40.1145" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="-1.8030841164871" comp-deviation="-41.003056143024"/>
+          <stats max="81.2385" mean="67.9942" min="40.1145" mode="76.409850293541" rstdev="22.740512085986" stdev="15.46222926877" sum="339.971" variance="239.08053396"/>
+        </variant>
+      </subject>
+      <subject name="benchArrayMap">
+        <executor name="remote">
+          <parameter name="php_config" type="collection"/>
+          <parameter name="safe_parameters" value="1" type="boolean"/>
+          <parameter name="executor" value="remote" type="string"/>
+        </executor>
+        <variant sleep="0" output-time-unit="microseconds" output-time-precision="" output-mode="time" revs="2000" warmup="1" retry-threshold="">
+          <parameter-set name=""/>
+          <iteration time-net="56187" time-revs="2000" time-avg="28.0935" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="-1.9706611906809" comp-deviation="-44.477054429029"/>
+          <iteration time-net="106126" time-revs="2000" time-avg="53.063" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.21585371081466" comp-deviation="4.8717340606348"/>
+          <iteration time-net="114392" time-revs="2000" time-avg="57.196" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.57776989207105" comp-deviation="13.040041108344"/>
+          <iteration time-net="118001" time-revs="2000" time-avg="59.0005" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.73578531647878" comp-deviation="16.606387604253"/>
+          <iteration time-net="111274" time-revs="2000" time-avg="55.637" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.44125227131646" comp-deviation="9.9588916557967"/>
+          <stats max="59.0005" mean="50.598" min="28.0935" mode="56.157781800391" rstdev="22.569609955966" stdev="11.41977124552" sum="252.99" variance="130.4111753"/>
+        </variant>
+      </subject>
+      <subject name="benchJsonEncode">
+        <executor name="remote">
+          <parameter name="php_config" type="collection"/>
+          <parameter name="safe_parameters" value="1" type="boolean"/>
+          <parameter name="executor" value="remote" type="string"/>
+        </executor>
+        <variant sleep="0" output-time-unit="microseconds" output-time-precision="" output-mode="time" revs="2000" warmup="1" retry-threshold="">
+          <parameter-set name=""/>
+          <iteration time-net="38438" time-revs="2000" time-avg="19.219" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="-0.33259093705688" comp-deviation="-10.185713084034"/>
+          <iteration time-net="21418" time-revs="2000" time-avg="10.709" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="-1.6311543773001" comp-deviation="-49.954669931678"/>
+          <iteration time-net="50484" time-revs="2000" time-avg="25.242" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.58647458592606" comp-deviation="17.960988102025"/>
+          <iteration time-net="60791" time-revs="2000" time-avg="30.3955" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="1.3728608008841" comp-deviation="42.044339349303"/>
+          <iteration time-net="42855" time-revs="2000" time-avg="21.4275" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.0044099275467719" comp-deviation="0.13505556438272"/>
+          <stats max="30.3955" mean="21.3986" min="10.709" mode="22.690411937378" rstdev="30.625347684358" stdev="6.553395649585" sum="106.993" variance="42.94699454"/>
+        </variant>
+      </subject>
+      <subject name="benchArithmeticLoop">
+        <executor name="remote">
+          <parameter name="php_config" type="collection"/>
+          <parameter name="safe_parameters" value="1" type="boolean"/>
+          <parameter name="executor" value="remote" type="string"/>
+        </executor>
+        <variant sleep="0" output-time-unit="microseconds" output-time-precision="" output-mode="time" revs="1000" warmup="1" retry-threshold="">
+          <parameter-set name=""/>
+          <iteration time-net="166227" time-revs="1000" time-avg="166.227" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="1.327461130728" comp-deviation="12.786959548491"/>
+          <iteration time-net="139075" time-revs="1000" time-avg="139.075" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="-0.5850927079148" comp-deviation="-5.6359893446527"/>
+          <iteration time-net="161705" time-revs="1000" time-avg="161.705" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="1.0089369535645" comp-deviation="9.7187297718708"/>
+          <iteration time-net="129062" time-revs="1000" time-avg="129.062" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="-1.2903962430625" comp-deviation="-12.429926707169"/>
+          <iteration time-net="140838" time-revs="1000" time-avg="140.838" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="-0.46090913331524" comp-deviation="-4.43977326854"/>
+          <stats max="166.227" mean="147.3814" min="129.062" mode="138.95327201566" rstdev="9.6326432861191" stdev="14.196724532088" sum="736.907" variance="201.54698744"/>
+        </variant>
+      </subject>
+      <subject name="benchRegexMatch">
+        <executor name="remote">
+          <parameter name="php_config" type="collection"/>
+          <parameter name="safe_parameters" value="1" type="boolean"/>
+          <parameter name="executor" value="remote" type="string"/>
+        </executor>
+        <variant sleep="0" output-time-unit="microseconds" output-time-precision="" output-mode="time" revs="500" warmup="1" retry-threshold="">
+          <parameter-set name=""/>
+          <iteration time-net="1314" time-revs="500" time-avg="2.628" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="-1.9969565549395" comp-deviation="-27.88144895719"/>
+          <iteration time-net="1973" time-revs="500" time-avg="3.946" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.59358354290524" comp-deviation="8.2875960482986"/>
+          <iteration time-net="1947" time-revs="500" time-avg="3.894" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.491377105054" comp-deviation="6.8605927552141"/>
+          <iteration time-net="1929" time-revs="500" time-avg="3.858" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.42061880192623" comp-deviation="5.8726673984632"/>
+          <iteration time-net="1947" time-revs="500" time-avg="3.894" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.491377105054" comp-deviation="6.8605927552141"/>
+          <stats max="3.946" mean="3.644" min="2.628" mode="3.8944148727985" rstdev="13.961970724013" stdev="0.50877421318302" sum="18.22" variance="0.2588512"/>
+        </variant>
+      </subject>
+      <subject name="benchRegexReplace">
+        <executor name="remote">
+          <parameter name="php_config" type="collection"/>
+          <parameter name="safe_parameters" value="1" type="boolean"/>
+          <parameter name="executor" value="remote" type="string"/>
+        </executor>
+        <variant sleep="0" output-time-unit="microseconds" output-time-precision="" output-mode="time" revs="500" warmup="1" retry-threshold="">
+          <parameter-set name=""/>
+          <iteration time-net="20896" time-revs="500" time-avg="41.792" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="0.6834344713067" comp-deviation="0.19947828755562"/>
+          <iteration time-net="20939" time-revs="500" time-avg="41.878" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="1.389869141167" comp-deviation="0.40566978671167"/>
+          <iteration time-net="20858" time-revs="500" time-avg="41.716" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="0.059143367709214" comp-deviation="0.017262544115384"/>
+          <iteration time-net="20814" time-revs="500" time-avg="41.628" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="-0.66372001540367" comp-deviation="-0.19372410618384"/>
+          <iteration time-net="20765" time-revs="500" time-avg="41.53" mem-peak="478688" mem-real="2097152" mem-final="424888" comp-z-value="-1.4687269647794" comp-deviation="-0.42868651219887"/>
+          <stats max="41.878" mean="41.7088" min="41.53" mode="41.729538160469" rstdev="0.29187624553708" stdev="0.12173807949857" sum="208.544" variance="0.01482016"/>
+        </variant>
+      </subject>
+      <subject name="benchRegexEmail">
+        <executor name="remote">
+          <parameter name="php_config" type="collection"/>
+          <parameter name="safe_parameters" value="1" type="boolean"/>
+          <parameter name="executor" value="remote" type="string"/>
+        </executor>
+        <variant sleep="0" output-time-unit="microseconds" output-time-precision="" output-mode="time" revs="500" warmup="1" retry-threshold="">
+          <parameter-set name=""/>
+          <iteration time-net="1564" time-revs="500" time-avg="3.128" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="-0.63585522913304" comp-deviation="-1.3995713024839"/>
+          <iteration time-net="1559" time-revs="500" time-avg="3.118" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="-0.77906586632517" comp-deviation="-1.7147900643046"/>
+          <iteration time-net="1651" time-revs="500" time-avg="3.302" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="1.85600985801" comp-deviation="4.0852351531963"/>
+          <iteration time-net="1562" time-revs="500" time-avg="3.124" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="-0.69313948400989" comp-deviation="-1.5256588072122"/>
+          <iteration time-net="1595" time-revs="500" time-avg="3.19" mem-peak="478680" mem-real="2097152" mem-final="424880" comp-z-value="0.25205072145814" comp-deviation="0.55478502080443"/>
+          <stats max="3.302" mean="3.1724" min="3.118" mode="3.1360039138943" rstdev="2.2010848356035" stdev="0.069827215324686" sum="15.862" variance="0.00487584"/>
+        </variant>
+      </subject>
+    </benchmark>
+    <result key="time" class="PhpBench\Model\Result\TimeResult"/>
+    <result key="mem" class="PhpBench\Model\Result\MemoryResult"/>
+    <result key="comp" class="PhpBench\Model\Result\ComputedResult"/>
+  </suite>
+</phpbench>
