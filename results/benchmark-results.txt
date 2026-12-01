@@ -1,0 +1,30 @@
+PHPBench (1.0.0+no-version-set) running benchmarks... #standwithukraine
+with PHP version 8.4.28, xdebug ❌, opcache ❌
+
+\PhpBench\Example\ExampleBench
+
+[0G    benchStringConcat.......................I0 [0G    benchStringConcat.......................I1 [0G    benchStringConcat.......................I2 [0G    benchStringConcat.......................I3 [0G    benchStringConcat.......................I4 - Mo26.021μs (±18.93%)
+[0G    benchArrayMap...........................I0 [0G    benchArrayMap...........................I1 [0G    benchArrayMap...........................I2 [0G    benchArrayMap...........................I3 [0G    benchArrayMap...........................I4 - Mo41.011μs (±26.50%)
+[0G    benchJsonEncode.........................I0 [0G    benchJsonEncode.........................I1 [0G    benchJsonEncode.........................I2 [0G    benchJsonEncode.........................I3 [0G    benchJsonEncode.........................I4 - Mo7.364μs (±5.11%)
+
+Subjects: 3, Assertions: 0, Failures: 0, Errors: 0
++------+--------------+-------------------+-----+------+----------+----------+--------------+----------------+
+| iter | benchmark    | subject           | set | revs | mem_peak | time_avg | comp_z_value | comp_deviation |
++------+--------------+-------------------+-----+------+----------+----------+--------------+----------------+
+| 0    | ExampleBench | benchStringConcat |     | 1000 | 472,768b | 17.565μs | -1.21σ       | -22.98%        |
+| 1    | ExampleBench | benchStringConcat |     | 1000 | 472,768b | 17.484μs | -1.23σ       | -23.34%        |
+| 2    | ExampleBench | benchStringConcat |     | 1000 | 472,768b | 26.394μs | +0.83σ       | +15.73%        |
+| 3    | ExampleBench | benchStringConcat |     | 1000 | 472,768b | 25.979μs | +0.73σ       | +13.91%        |
+| 4    | ExampleBench | benchStringConcat |     | 1000 | 472,768b | 26.610μs | +0.88σ       | +16.68%        |
+| 0    | ExampleBench | benchArrayMap     |     | 1000 | 472,760b | 46.245μs | +0.96σ       | +25.38%        |
+| 1    | ExampleBench | benchArrayMap     |     | 1000 | 472,760b | 35.434μs | -0.15σ       | -3.93%         |
+| 2    | ExampleBench | benchArrayMap     |     | 1000 | 472,760b | 19.499μs | -1.78σ       | -47.14%        |
+| 3    | ExampleBench | benchArrayMap     |     | 1000 | 472,760b | 46.133μs | +0.95σ       | +25.07%        |
+| 4    | ExampleBench | benchArrayMap     |     | 1000 | 472,760b | 37.113μs | +0.02σ       | +0.62%         |
+| 0    | ExampleBench | benchJsonEncode   |     | 1000 | 472,800b | 7.309μs  | +0.30σ       | +1.55%         |
+| 1    | ExampleBench | benchJsonEncode   |     | 1000 | 472,800b | 6.488μs  | -1.93σ       | -9.85%         |
+| 2    | ExampleBench | benchJsonEncode   |     | 1000 | 472,800b | 7.554μs  | +0.97σ       | +4.96%         |
+| 3    | ExampleBench | benchJsonEncode   |     | 1000 | 472,800b | 7.360μs  | +0.44σ       | +2.26%         |
+| 4    | ExampleBench | benchJsonEncode   |     | 1000 | 472,800b | 7.275μs  | +0.21σ       | +1.08%         |
++------+--------------+-------------------+-----+------+----------+----------+--------------+----------------+
+
