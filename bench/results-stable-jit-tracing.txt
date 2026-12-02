@@ -1,0 +1,6 @@
+# JIT: tracing  revs=2000  warmup=300
+strconcat      31.147 us/op
+intloop        33.670 us/op
+fpmath         27.506 us/op
+bitops         19.927 us/op
+division       22.560 us/op
