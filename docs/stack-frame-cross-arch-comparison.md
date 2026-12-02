@@ -97,6 +97,40 @@ guard→exit-stub 栈越界是上述差异叠加的结果：
   注意：本轮实测单纯把 256→384 **未改变崩溃签名**，说明还有其它硬编码偏移（exit stub 的
   `sp+256/264`）需要一并改，工作量更大。
 
+## 7. 方案 A 实施中发现的第 5 个真实 bug：IR_REGSET_PRESERVED 符号扩展
+
+实施 Option A 时插桩 `used_preserved_regs`，发现：
+```
+修复前: preserved=0xffffffffffc00000  (bit 22..63 全 1 —— 所有 FPR 被当成 preserved!)
+修复后: preserved=0xffc00000          (仅 bit 22..31 = r22-r31 GPR)
+frame:  修复前 336  →  修复后 80
+```
+
+根因：`zend_jit_ir.c` 的 LoongArch `IR_REGSET_PRESERVED` 用 `(1<<31)`——
+**`1<<31` 是有符号 int 且符号位为 1**，OR 出的表达式为负，
+赋给 64 位 `used_preserved_regs` 时符号扩展成 `0xffffffffffc00000`，
+把 bit 32-63（所有 FPR）也标成 preserved，导致 prologue/epilogue 保存 32 个 FPR，
+帧需求从应有的 80 膨胀到 336。
+
+对比：aarch64 掩码最高位 `1<<28`、x64 `1<<15`，都不会符号扩展。
+**LoongArch 是唯一触及 bit 31 的后端**，这是它独有的 bug。
+
+修复：把掩码改成 `1ULL<<22 ... 1ULL<<31`（无符号）。
+已应用并验证：preserved 正确、frame 从 336 降到 80。
+
+## 8. 方案 A 的最终结果（部分成功）
+
+- 符号扩展修复（真 bug，已确认）：frame 336→80，FPR 不再被错误保存。
+- 但崩溃仍存在，签名变化：pc 从 0x8a0 → 0x5a0，exit stub 从 176 字节缩到 48 字节
+  （FPR 移除生效），但 stub 仍用 `sp+256/264`、`sp+272` 这些基于 **256 字节固定帧**的偏移，
+  与实际 80 字节帧不符 → 仍越界。
+- 尝试把 `fixed_stack_frame_size` 从 32×8 改到 16×8（对齐 aarch64）无效，已回退：
+  说明 exit stub 的偏移来自另一处独立的 stub 编译，不受此常量控制。
+
+**结论**：方案 A 修掉了一个真实 bug（符号扩展），但第四项的完整修复仍需
+系统性统一 deopt exit stub 的帧布局常量——它硬编码了 256 字节帧偏移，
+与 trace 实际帧（80）脱节。这是比预期更深的一处结构性问题。
+
 **结论**：方案 A 与已工作的 aarch64/x64 完全一致，是更稳妥的路径；
 方案 B 更贴近 LP64D ABI（和 RISC-V 一样保存 FPR），但需要系统性改所有帧偏移常量。
 
