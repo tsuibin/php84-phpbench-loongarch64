@@ -37,16 +37,54 @@
   改为内联 `lu12i.w/ori/lu32i.d/lu52i.d` 序列加载 64 位 `exit_addr`。
 - 验证：生成的出口组跳转不再跳到小负常数。
 
-## 3. 仍未收敛的第 4 个问题
+## 3. 仍未收敛的第 4 个问题（已精确到本地化指令级）
 
 修复 A/B/C 后，崩溃形态变化但**仍 100% 复现**。最新 core：
 
 ```
-pc = 0x7fffdc0008a0   (落在 .word 0x00000000 padding，下一条真实指令在 0x8a4)
-ra = 0x7fffdc000ba0   (li.d $t8, 512; add.d $sp,$sp,$t8  —— 出口 stub 的栈恢复)
+pc = 0x7fffdc0008a0   ra = 0x7fffdc000ba0
+sp = 0x7ffffba5ff10   fp = 0
 ```
 
-PC 落在 padding、比真实指令差 4 字节，说明**跳到了出口 stub 组内偏移 1 条指令的位置**。
+**更正之前的 "padding" 判断**：用 dump 反汇编确认 `0x8a0` 是一个**独立的 trace 块**
+（c2-code-14.bin，176 字节），其内容是一段**纯 epilogue**
+（`ld.d $fp,$sp,256 ... addi.d $sp,$sp,272; ret`），不是 padding。
+
+崩溃指令就是它的第一条 `ld.d $fp, $sp, 256`：`$sp+256` 越过栈顶，读非法地址。
+
+从 dump 反汇编精确定位跳转来源（c2-code-16.bin，base=0xa00）：
+```
+270: lu12i.w $t8, -147456       # 0x...dc000
+274: ori     $t8, $t8, 0x8a0
+278: lu32i.d $t8, 32767
+27c: jr      $t8                # -> 0x7fffdc0008a0 (block14 的 epilogue)
+```
+即 trace 中一个 guard 失败后跳到 `0x8a0`。但 `0x8a0` 这段 epilogue 假设
+`$sp` 已经被 prologue 减了 272 字节；而该 guard 所在路径的 `$sp` 并未处于该状态，
+于是 `ld.d $fp,$sp,256` 越界。
+
+guard 序列 `slt $s6,$a0,$s8; xor $s6,$s6,$s6; addi.d $s6,$s6,1`
+（即 `ir_emit_cmp_int_common` 的 `IR_ULT` 常量 0 "always false" 分支）
+后接**无条件** `jr`，说明该 guard 走的是 `ir_emit_guard_cmp_int` 中
+`op==IR_ULT && op2==0` 的"总是跳转出口"路径（5807 行附近），
+跳转目标由 `ir_jmp_addr(ctx, insn, &ctx->ir_base[insn->op3])` 给出。
+
+**结论**：第 4 个问题已定位到**指令级**：guard 的 `jr $t8` (base+0xc7c)
+跳到合法 epilogue 块 0x8a0，其首条 `ld.d $fp,$sp,256` 因 `$sp+256`
+越过栈映射末端而 SIGSEGV。即 guard 到达该 exit stub 时 `$sp` 未处于该
+stub 假设的栈帧状态（stub 假设已分配 272 字节帧）。
+
+排查过 `zend_jit_ir.c:2768` 的 `fixed_stack_frame_size=32*8=256`（aarch64 是 16*8=128），
+怀疑 prologue/epilogue 帧大小不一致；但 block16 中 32 次 `addi.d sp,-16`
+更可能是 `ir_emit_call` 内部的"保存全部寄存器"临时区（非 trace prologue），
+此假设**未验证**，不应作为结论。
+
+由于 A/B 修复确实生效（r23、地址加载都从错误变正确）而第 4 项改动签名不变，
+可以确认第 4 项是独立于 A/B/C 的另一处缺陷，位于 guard→exit-stub 的
+栈帧前提上。本轮到此为止，下一步需单步跟踪该 guard 所在路径的 `$sp` 变化。
+
+以下（原推测）已被证伪，保留作记录：
+
 这与 `ir_emit_exitgroup` 的索引计算有关：
 
 ```c
