@@ -1,0 +1,6 @@
+sc     21.905 us/op
+am     15.219 us/op
+je      2.529 us/op
+al     24.441 us/op
+rm      0.505 us/op
+sw      0.136 us/op
