@@ -1,0 +1,6 @@
+# JIT:   revs=2000  warmup=300
+strconcat      26.566 us/op
+intloop        33.298 us/op
+fpmath         20.553 us/op
+bitops         22.045 us/op
+division       22.599 us/op
