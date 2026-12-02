@@ -83,6 +83,31 @@ stub 假设的栈帧状态（stub 假设已分配 272 字节帧）。
 可以确认第 4 项是独立于 A/B/C 的另一处缺陷，位于 guard→exit-stub 的
 栈帧前提上。本轮到此为止，下一步需单步跟踪该 guard 所在路径的 `$sp` 变化。
 
+## 6. 深水区追加调查（第 3 轮）
+
+- 用 `JIT_LOG_FRAME` 插桩确认：trace 实际需要 **336 字节**栈帧，但
+  `zend_jit_ir.c:2768` 的 `fixed_stack_frame_size=32*8=256` 强制钳制为 256。
+  336-256=80，与"exit stub 读 sp+256 越界"方向一致。
+- 尝试把 `fixed_stack_frame_size` 提到 48*8=384：**崩溃签名完全不变**
+  （pc=0x8a0, ra=0xba0），说明该值不决定 exit stub 的栈布局，已回退。
+- 反汇编 `ir_emit_call` 的"保存全部寄存器"序列：aarch64 保存 16 对 GPR + 16 对 FPR
+  （512 字节）后 `add sp,sp,#512` 恢复；LoongArch 逐寄存器 `addi.d r3,r3,-16` × 32
+  后 `add.d sp,sp,512` 恢复，两者平衡。
+- 崩溃 trace（d3-code-16）结构：开头 32×`addi.d sp,-16`（512B call 保存区），
+  0x19c helper 调用，0x1a4 `+512` 平衡，0x1b0 `bne $s6,0x264` 跳到 guard，
+  guard 无条件 `jr $t8` → 0x8a0 exit stub（读 sp+256 越界）。
+  即 guard 在 call 保存区已释放（sp 回到 trace 帧基）后触发，而 exit stub
+  假设的帧布局与实际不符。
+
+**结论**：第 4 项仍未被单一补丁修掉，但已收敛到"`ir_emit_call` 的 512 字节
+寄存器保存区与 guard→exit-stub 的栈帧假设不一致"这一具体机制。
+这不是参数/立即数编码问题（A/B/C 那类），而是 **LoongArch 栈帧模型在
+IR JIT 中的适配缺陷**，需要系统性核对 prologue/epilogue/call/guard 四者的
+栈布局约定，无法靠改单个常量解决。
+
+本轮所有临时插桩（JIT_DUMP_CODE、JIT_LOG_FRAME、frame 常量）均已清除，
+源码树恢复到 A/B/C 三处确认修复的干净状态，可编译、JIT off 正常。
+
 以下（原推测）已被证伪，保留作记录：
 
 这与 `ir_emit_exitgroup` 的索引计算有关：
