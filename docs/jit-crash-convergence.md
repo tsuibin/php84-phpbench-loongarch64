@@ -399,3 +399,39 @@ LoongArch 移植用 `load_imm_int(INT_TMP,512)` 代替立即数 add,**覆盖了�
 **状态**:该修复引入 SIGBUS(比活锁更糟),已回退。源码树恢复 GitHub 4 提交
 干净状态,可编译、JIT off 正常。exit_num=512 的根因(INT_TMP 被覆盖)已确定,
 但正确修复需要搞清 exit_num 的传递链。
+
+## 11. 决定性突破：exit_num 从越界 512 / 垃圾 → 合法值（2026-12-03）
+
+本轮用 gdb 断点在 `zend_jit_trace_exit` 入口抓到关键证据：
+
+| 状态 | a0 (exit_num) | r20/$t8 (INT_TMP) |
+|---|---|---|
+| 原始 | 0x200 (512) | 函数地址（被 `load_imm_int(TMP,addr)` 覆盖）|
+| 仅 addi.d 修复 | 0x1ffff80003d5 (垃圾) | — |
+| addi.d + 表基址修复 | 0x1 (合法) | — |
+| 实际运行 + 两修复 | 0 (合法) | — |
+
+**发现两个串联的 bug**（修正 §10 的单一归因）：
+
+1. **exitgroup 表基址**：`addi.d tmp, r0, 0` 把表基址填 0，dispatch 算出
+   `exit_num = ra >> 2` = 垃圾 `0x1ffff80003d5`。
+2. **exitcall 参数传递**：`load_imm_int(INT_TMP, 512)` 把承载 exit_num 的 INT_TMP
+   覆盖成 512，于是原始代码里 a0 恰好变成 512（掩盖了 bug 1）。
+
+**两者必须同时修**：仅修 addi.d → 暴露 bug1 的垃圾值；仅修表基址 → 512 仍来自
+被覆盖的 INT_TMP。同时修后 exit_num 变成合法值（gdb 断点 1、运行 0），
+`exit_count=5` 不再越界。**SIGSEGV 和越界彻底消除**。
+
+**整批 5 个修复**（均已上传 php84-jit-loongarch64 独立提交）：
+- `f827c316` CMP_FLAG 4 处 `xor x,x,x; addi.d 1` → `xori x,x,1`（取反 bug）
+- `6b0f3f94` exitcall `load_imm_int(TMP,512)` → `addi.d a0,a1,512`（不覆盖 exit_num）
+- `620537c4` exitgroup 表基址绝对地址加载（替代 `addi.d tmp,r0,0`）
+- `56df8fb6` zend_jit_ir.c 加 LoongArch 豁免保留 IR_USE_FRAME_POINTER
+- `1d87fd0b` 实现 LoongArch `ir_patch_code`
+
+**但**：exit_num 合法后仍是 CPU 满载的活锁——exit 0 反复 deopt，30 秒无进展。
+CMP_FLAG 修复单独对活锁无效。活锁的**新**根因（exit 0 的 guard 为何反复失败、
+deopt 恢复的 opline 是否正确）尚未定位。这批修复消除了所有确定性错误，
+把问题收敛为纯粹的 deopt 活锁，但仍不可用。
+
+源码树保留这 5 个修复（可编译、JIT off 正常、无插桩），JIT on 仍活锁。
