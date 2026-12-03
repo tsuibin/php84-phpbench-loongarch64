@@ -512,3 +512,70 @@ IR_GUARD_NOT 退出条件 = 条件为真，与具体比较 op 无关（op 语义
 这是决定性突破。剩余是堆破坏的间歇性问题，需要继续追（可能与 ir_patch/栈帧有关）。
 
 源码树保留所有修复（无插桩、可编译、JIT off 正常），JIT on 大部分可用但不稳定。
+
+## 14. 根因收敛：R2=$tp 误当帧指针 + TLS 破坏（2026-12-04）
+
+### 根因：LoongArch LP64D 寄存器映射错误
+
+`ir_loongarch64.h` 把 `IR_REG_FP` / `IR_REG_FRAME_POINTER` 映射为 **R2**，
+但 LoongArch LP64D ABI 中 **R2 是 $tp（TLS 线程指针）**，真正帧指针是 **R22**。
+aarch64 的 x29(fp) 与 tpidr_el0(tp) 是分开的，照抄时把 r2 当 fp 用，导致：
+
+- JIT prologue `or Rr(IR_REG_FP), r3, r0` = `or $r2, $sp, $zero` → **把 $tp 改成 sp**
+- guard exit 跳到 exit stub，**绕过 epilogue**（唯一恢复 r2 的地方）
+- 之后所有 C 代码的 TLS 访问（`$tp` 相对寻址）全部错位
+
+### 铁证（gdb + core dump）
+
+`bit` workload 崩溃栈：`strncasecmp ← get_default_content_type ← sapi_send_headers ← php_output_header`。
+- glibc `strncasecmp+24` 用 `$tp` 读 locale 结构，`+32` 取 ctype tolower 表到 `$t3`
+- core 中 `$t3 = 0`（表基址 NULL），`$a0 = 0`
+- 正常 PHP：`tp = 0x7ffff7f8a040`（mmap 的 TLS 区）
+- JIT bit 跑到 `php_output_header`：`tp = 0x7ffffffcf3f0 = sp+0xb0`（指向栈！）
+- `add` workload 跑完 `tp` 仍正确 → 只有带 guard exit 的 trace 会破坏 tp
+
+### 修复（已应用、已重建、已验证）
+
+`ir_loongarch64.h`:
+```
+IR_REG_FRAME_POINTER = R22; IR_REG_FP = R22;
+IR_REGSET_FIXED 增加 R22（fp 不再参与寄存器分配）
+```
+`zend_jit_ir.c` LoongArch 段:
+```
+#define IR_REG_FP 22   /* R22=$fp; r2=$tp 永不作 FP */
+```
+原理与 aarch64 一致：aarch64 也是 prologue 存 x29、epilogue 最后恢复 x29，
+guard exit 绕过 epilogue 时 x29 残留无害（tp 是系统寄存器 tpidr_el0）；
+LoongArch 改用真正的 fp(r22) 后，残留的只是 r22（普通 callee-saved），
+`$tp`(r2) 全程不被 JIT 触碰 → TLS 完好。
+
+### 验证
+
+- gdb: JIT bit 跑到 `php_output_header` 时 `tp = 0x7ffff7f8a040`（正确 TLS 地址）
+- iso.php 全部 10 个 workload，每个 10 次：`ok=10 bad=0`，输出正确
+- bit/switch（此前必崩）：10/10 通过
+- 堆破坏 `MALLOC_CHECK_=3` 单 workload：10/10 通过
+
+### 剩余问题（已精确定位，非 TLS 类）
+
+`zend_mm_heap corrupted` 在**实例方法调用**密集循环（如 `jit-bench-inline.php` 的
+`arithmeticLoop`）仍 100% 触发；纯函数/静态方法不触发。gdb watchpoint 抓到破坏写入：
+
+- 被写地址 = 已被释放对象 `$c` 的内存（已成为 Zend MM free slot，bin=4）
+- 写入来自 `zend_object_release` → `GC_DELREF` 把 `next_free_slot` 指针从
+  `0x...2872` 减 1 → `0x...2871`，与 shadow 编码不符 → panic
+- 首个 `zend_objects_store_del(object=$c)` 调用栈在 `zend_leave_helper_SPEC`
+  （VM 解释器，方法返回时）：说明 JIT 已多减了一次 `$this` 引用计数，
+  VM 再减一次 → 提前释放 → use-after-free/double-release
+- 佐证：`$keep=$c`（refcount=2）时 10/10 通过；`zend.enable_gc=0` 无效
+- `opcache.jit=1200`（O=0，几乎不编译）通过；O≥1 全部触发（部分配置 SIGBUS）
+
+这是**另一个独立的 JIT 实例方法 refcount 释放 bug**（`$this` 多减一次），
+与 TLS/帧指针无关。触发链涉及 TRACE 3（`$main()` 外层含方法调用的 loop）与
+`ZEND_CALL_RELEASE_THIS` 标志处理（见 zend_jit_ir.c:10602 / 11120）。
+需要继续审计 `jit_OBJ_RELEASE` 在 tracing 内联 DO_FCALL 路径上的调用次数。
+
+**当前状态**：源码树保留 6 个已提交修复 + 本次 FP 映射修复（共 7 处），
+无插桩、可编译、JIT off 正常。JIT on：全部 10 个 iso workload 稳定通过；
+仅实例方法密集循环仍有独立 refcount 堆破坏待修。
