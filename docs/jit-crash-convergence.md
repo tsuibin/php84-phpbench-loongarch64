@@ -473,3 +473,42 @@ tracing 活锁和 function 崩溃可能是同一类问题的不同表现。要�
 
 **状态**：所有插桩已清除,源码树保留 5 个已提交修复,可编译、JIT off 正常。
 tracing 仍活锁、function 仍崩溃,JIT on 整体不可用。
+
+## 13. 历史性突破：guard_jcc 无条件跳转 bug — JIT 终于能正确执行（2026-12-03）
+
+系统性对照 aarch64 审计 emit 时，发现**根本性 bug**：
+
+`ir_emit_guard_jcc`（LoongArch dasc 5667）的所有 case（EQ/NE/LT/GE/LE/GT/ULT/UGE/ULE/UGT）
+都生成**无条件跳转** `load_imm_int(INT_TMP, addr); jirl r0, INT_TMP, 0`，
+完全没有检查 `IR_REG_CMP_FLAG`。而 aarch64 原版是 `beq/bne/blt/bge/...` 条件跳转。
+
+**后果**：每个 guard 100% 跳到 exit → deopt → 重进 trace → 又跳 → 活锁。
+这就是困扰整个移植的核心 bug，之前所有"栈帧/参数/pass"问题都是它的表层症状。
+
+**修复**：重写 `ir_emit_guard_jcc`，增加 `exit_on_false` 参数（由调用者传
+`insn->op == IR_GUARD`），根据 CMP_FLAG 条件跳转：
+```c
+if (exit_on_false) beqz CMP_FLAG, >skip;   /* IR_GUARD: 条件假则退出 */
+else               bnez CMP_FLAG, >skip;   /* IR_GUARD_NOT: 条件真则退出 */
+load_imm_int(INT_TMP, addr); jirl r0, INT_TMP, 0;   /* 退出 */
+skip:
+```
+关键洞察：CMP_FLAG 存的是比较布尔值；IR_GUARD 退出条件 = 条件为假，
+IR_GUARD_NOT 退出条件 = 条件为真，与具体比较 op 无关（op 语义已在 cmp 阶段算进布尔值）。
+
+**验证结果**（修复后，配合已提交的 5 修复）：
+- iso.php 9/10 workload 100% 通过（add/mul/float/concat/array/cmp/func/switch/mod），10 次各全过
+- probe.php 9/10 workload 100% 通过（sc/arith/float/bit/div/minmax/cmp/call/loadstore）
+- 所有通过 workload 的**输出正确**（`ok`），TRACE_EXIT 次数从"反复"降到 0
+- 提交：`da4e2881` fix(jit): guard_jcc 用 CMP_FLAG 条件跳转
+
+**剩余问题**：
+- `bit`/`switch`（不同脚本各一个）仍崩溃，栈在 `strncasecmp ← get_default_content_type`（SAPI 输出路径），
+  疑似 JIT 破坏了 SG(default_charset) 等全局状态
+- 多 workload 同进程或重复运行时偶发 `zend_mm_heap corrupted`（堆破坏）——说明还有内存越界写入点
+- 单 workload 独立进程单次运行可靠，可作为有限基线；phpbench 完整对比暂不可靠
+
+**结论**：移植从"JIT on 100% 崩溃/活锁"进步到"JIT on 能正确执行大部分 workload"，
+这是决定性突破。剩余是堆破坏的间歇性问题，需要继续追（可能与 ir_patch/栈帧有关）。
+
+源码树保留所有修复（无插桩、可编译、JIT off 正常），JIT on 大部分可用但不稳定。
