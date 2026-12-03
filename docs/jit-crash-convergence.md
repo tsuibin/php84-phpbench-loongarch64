@@ -231,3 +231,66 @@ exitgroup 表基址），而不是单一的"栈帧模型缺陷"。这为后续�
 
 **结论修正**：exit_num=512 不宜再当作"表基址错误"的证据。真正让 guard 反复 deopt 的原因
 仍未定位。三项实验性改动已全部回退，源码树回到 4 提交干净状态。
+
+## 7. 第 4 项的决定性收敛（指令级 + 编译期调用栈，2026-12-03）
+
+本轮用 `JIT_ADDRLOG` 插桩（在 `ir_emit_load_imm_int` 里记录所有 JIT buffer 地址的
+加载请求 + backtrace），首次把崩溃地址追到**编译期请求源**，拿到了完整证据链：
+
+### 7.1 崩溃的精确指令序列（core，base 0x...dc000000）
+
+```
+pc = 0x5a0  (= .word 0 padding)   ra = 0x7a0   t8 = 0x5a0
+0x7e4: slt   $s6,$a0,$s8
+0x7e8: xor   $s6,$s6,$s6
+0x7ec: addi.d $s6,$s6,1          # s6=1，无条件
+0x7f0: lu12i.w $t8,-147456       # 表基 dc000
+0x7f4: ori   $t8,$t8,0x5a0
+0x7f8: lu32i.d $t8,32767
+0x7fc: jr    $t8                 # -> 0x5a0 = PADDING
+0x5a0: .word 0                   # SIGSEGV（执行 0 指令）
+0x5a4: ld.d  $s0,$sp,264         # 真正的 epilogue 起点
+```
+
+guard 跳到 `0x5a0`，比真实代码块起点 `0x5a4` **少 4 字节**。
+
+### 7.2 关键：这是 stub 编译期生成的 target
+
+`JIT_ADDRLOG` 显示 `ir_emit_load_imm_int` 被请求加载 `0x...5a0` 两次，
+backtrace 解析为：
+
+```
+ir_emit_load_imm_int  (dasc:1352)
+ir_emit_guard_jcc     (dasc:5696)      <- 无条件 jirl 到 target
+ir_emit_code          (dasc:6765)
+zend_jit_ir_compile   (zend_jit_ir.c:2946)
+zend_jit_setup_stubs  (zend_jit_ir.c:2986)   <- 注意：stub 编译期！
+zend_jit_finish       (zend_jit_ir.c:16625)
+```
+
+而 trace 编译期的 guard target 是 `0x...f50..f60`（exit group 的 `bl` 序列，正确），
+caller 是 `0x7f650` 而非 stub 路径的 `0x84734`。
+
+**结论**：崩溃来自某个 stub（在 `zend_jit_setup_stubs` 里编译）的 guard，其 target
+是 `0x5a0`——一个因代码块 16 字节对齐产生的 padding word，而真实代码在 `0x5a4`。
+这是一个**exit target 指向 padding（off-by-4）**的确定性代码生成缺陷，被间歇性的
+地址布局所掩盖（padding 位置随布局变化，有时恰好落在合法指令上）。
+
+### 7.3 已验证排除的路径（避免重复）
+
+- exitgroup dispatch 的 `addi.d tmp,r0,0` 表基址：改成绝对地址加载后崩溃签名**完全不变**，
+  且 `ir_emit_guard_jcc` 的 target 是 `val.addr` 常量（不经 snapshot handler——插桩确认
+  `zend_jit_snapshot_handler` 0 次调用）。此路径不在崩溃链上。
+- `zend_jit_snapshot_handler`：0 次调用，排除。
+- JIT buffer 内无 `0x5a0` 常量：地址由 `lu12i.w/ori/lu32i.d` 即时生成，
+  即 codegen 时 `addr` 本身就是 `base+0x5a0`。
+
+### 7.4 下一步（明确）
+
+定位 `zend_jit_setup_stubs` 编译的那个 stub 中，是哪个 IR guard 的
+`ir_jmp_addr` 解析出了 `base+0x5a0`。重点看 stub 里 guard 的 exit target 是通过
+`zend_jit_trace_get_exit_addr` 还是固定 exit point 得到，以及该地址为何落在
+对齐 padding 上（怀疑 exit point 地址与实际代码块起点相差一个对齐空洞）。
+
+本轮所有插桩（JIT_DUMP_CODE / JIT_ADDRLOG / JIT_SNAPLOG / dispatch 表基址实验）
+已全部清除，源码树从 GitHub 4 提交状态恢复，可编译、JIT off 正常。
