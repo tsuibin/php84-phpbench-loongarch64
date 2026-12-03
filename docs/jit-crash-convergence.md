@@ -435,3 +435,41 @@ deopt 恢复的 opline 是否正确）尚未定位。这批修复消除了所有
 把问题收敛为纯粹的 deopt 活锁，但仍不可用。
 
 源码树保留这 5 个修复（可编译、JIT off 正常、无插桩），JIT on 仍活锁。
+
+## 12. 活锁的精确定位（2026-12-03，仍未解）
+
+5 修复后 exit_num 合法(运行 exit 0)。用 `opcache.jit_debug=32768`(TRACE_EXIT)
+看到 `TRACE 1 exit 0` 反复;TRACE_EXIT_INFO 显示 exit_0 对应 opline `0029`,
+opcode=20=`ZEND_IS_SMALLER`(循环比较)。
+
+插桩 `zend_jit_trace_exit` 返回值：
+```
+JIT_EXITRET num=0 ret=1 opcode=20 ex_opcode=20 t_opcode=20
+```
+- `ret=1` 且 `orig_opline == t->opline == EX(opline)` —— 退出的 opline 恰好是
+  trace 入口。ret=1 的语义是"调用原始 handler 而非再进 JIT trace",**这本是防活锁机制**,
+  但原始 handler 执行完 `IS_SMALLER` 后又进 JIT trace 入口 → 又失败,形成循环。
+
+dump 生成代码发现一个具体异常（z-code-1.bin，某 stub）：
+```
+18: slt   $a1, $a0, $s8     # rk=r31，结果写 r5(a1)
+1c: li.d  $a2, 1
+20: li.w  $a1, 0            # 又把 a1 清零，覆盖 slt 结果
+28: beqz  $s6, ...          # 检查 s6(r29=CMP_FLAG)，但 slt 写的是 a1
+```
+slt 结果寄存器(a1)与条件跳转检查的寄存器(s6/CMP_FLAG)不一致,且 slt 结果被
+`li.w a1,0` 覆盖。这是 fused-register 路径的 codegen 错误,可能是 guard 恒失败的
+直接原因（需确认该片段是否在 TRACE 1 的执行路径上）。
+
+**function 模式**：5 修复后仍 SIGSEGV(10/10),但崩溃点更明确:
+```
+zend_hash_find(ht=valid, key=0x0) → zend_string_hash_val(NULL)
+```
+JIT 调用 helper 时传入 **NULL key**——又一处参数传递错误（不同于 deopt 活锁）。
+
+**结论**：codegen 里"寄存器赋值/参数传递"存在系统性问题（已修 5 处,仍有新实例）。
+tracing 活锁和 function 崩溃可能是同一类问题的不同表现。要彻底解决需要系统性
+核对所有 emit 的目标寄存器与调用约定,而非逐点补丁。
+
+**状态**：所有插桩已清除,源码树保留 5 个已提交修复,可编译、JIT off 正常。
+tracing 仍活锁、function 仍崩溃,JIT on 整体不可用。
