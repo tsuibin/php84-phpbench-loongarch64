@@ -356,3 +356,46 @@ addi.d CMP_FLAG, CMP_FLAG, 1         # ← 恒为 1
 **结论**：CMP_FLAG 取反 bug 是真实且已定位的（可作为独立提交），但它不是活锁的根因。
 活锁在 tracing 模式的 deopt 重编译循环里，guard 为何反复失败仍未定位。
 所有实验性改动已回退，源码树恢复 GitHub 4 提交状态。
+
+## 10. exit_num=512 的根因：INT_TMP 被载荷立即数覆盖（确定）
+
+追查 deopt 活锁时，`zend_jit_trace_exit` 插桩显示：
+```
+JIT_EXIT num=512 trace=1 exit_count=5
+```
+exit_num=512 恒定且**远超 exit_count=5**——`t->exit_info[512]` 严重越界,
+deopt 用错误状态恢复 VM,导致 guard 反复失败 → 活锁。
+
+用 JIT_EGDUMP dump exitgroup 确认表基址修复已生效(dispatch 正确算出 index),
+但 exit_num 仍是 512——说明 512 **不是** dispatch 算的,而是参数传递时产生的。
+
+**根因在 `ir_emit_exitcall` 的参数传递**(dasc 6053-6057):
+
+```c
+| or a1, sp, r0
+ir_emit_load_imm_int(ctx, IR_ADDR, IR_REG_INT_TMP, 512);  /* ← 覆盖 INT_TMP=512! */
+| add.d a0, a1, INT_TMP        /* a0 = sp+512 (regs buffer 指针) */
+| st.d a0, 248(sp)
+| or a0, INT_TMP, r0            /* ← 用被覆盖的 INT_TMP(=512) 当 exit_num! */
+```
+
+对比 aarch64 原版:
+```asm
+mov x1, sp
+add x0, x1, #512      /* 立即数 add,不碰 X17=INT_TMP */
+str x0, [sp,#248]
+mov x0, Rx(IR_REG_INT_TMP)   /* INT_TMP 保留 dispatch 算出的真实 exit_num */
+```
+
+LoongArch 移植用 `load_imm_int(INT_TMP,512)` 代替立即数 add,**覆盖了承载 exit_num
+的 INT_TMP**,导致 exit_num 恒为 512。这就是活锁的直接根因。
+
+**修复尝试**:改用 `addi.d a0, a1, 512`(512 在 imm12 范围内),不覆盖 INT_TMP。
+结果:exit_num 不再是 512,但变成垃圾值 `0x1ffff6800421`(SIGBUS)——
+说明 exit_num 的真实传递链比 aarch64 更复杂,INT_TMP 在跨 stub 跳转后并不
+承载 exit_num。需要进一步追踪 dispatch 算出的 index 到底通过哪个寄存器/栈槽
+传到 exitcall 的 a0 参数。
+
+**状态**:该修复引入 SIGBUS(比活锁更糟),已回退。源码树恢复 GitHub 4 提交
+干净状态,可编译、JIT off 正常。exit_num=512 的根因(INT_TMP 被覆盖)已确定,
+但正确修复需要搞清 exit_num 的传递链。
