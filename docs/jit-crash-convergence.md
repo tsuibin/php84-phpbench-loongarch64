@@ -329,3 +329,30 @@ JIT_STUBADDR stub=JIT$$trace_exit val=0x...5a0   ← trace_exit 的 guard target
 **状态**:两项实验性修复已回退(因为活锁仍不可用),源码树恢复 GitHub 4 提交干净状态,
 可编译、JIT off 正常。本轮把崩溃彻底分成两个独立层次,为后续修复明确了顺序:
 先 FP 相对(已验证消 SIGSEGV),再攻 guard/deopt 活锁。
+
+## 9. 又一处真实 bug：CMP_FLAG 取反被写成清零（4 处）
+
+在追查 deopt 活锁时，发现 `ir_emit_cmp_int_common` 的 4 处取反逻辑写错：
+
+```c
+slt   CMP_FLAG, b, a        # = !(a<=b)
+xor   CMP_FLAG, CMP_FLAG, CMP_FLAG   # ← 把自己清零，丢弃比较结果
+addi.d CMP_FLAG, CMP_FLAG, 1         # ← 恒为 1
+```
+
+`xor reg,reg,reg` 是清零，不是取反。正确应为 `xori CMP_FLAG, CMP_FLAG, 1`
+（LoongArch DynASM 支持 `xori`，编码 `0x03c00000DJT`）。4 处分别在：
+- IR_EQ (op2≠reg)：`(a!=b)` 被清零加1 → EQ 恒真
+- IR_LE：`!(a<=b)` 被清零加1 → LE 恒真
+- IR_UGE/ULE：同类
+- 常量0 的 IR_EQ：结果恰好仍对（0→1），但同一模式已统一修正
+
+修复后 `xor;addi.d` 模式 0 处残留，可编译。但实测：
+- 单独 CMP_FLAG 修复：SIGSEGV 不变
+- 三修复组合（CMP_FLAG + FP 豁免 + ir_patch_code）：SIGSEGV **消失**，
+  但变成 `zend_jit_trace_exit` 反复调用的活锁（line 8761 `JIT_G(tracing)` 总返回 1，
+  guard 反复失败），仍不可用
+
+**结论**：CMP_FLAG 取反 bug 是真实且已定位的（可作为独立提交），但它不是活锁的根因。
+活锁在 tracing 模式的 deopt 重编译循环里，guard 为何反复失败仍未定位。
+所有实验性改动已回退，源码树恢复 GitHub 4 提交状态。
