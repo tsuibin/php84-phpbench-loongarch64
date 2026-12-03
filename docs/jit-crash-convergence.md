@@ -210,3 +210,24 @@ LoongArch 崩的结构性差异，也解释了此前 `JIT_COMP`(b09900) 与 `JIT
 4 个已固化提交的状态，可编译、`opcache.jit=off` 正常。
 "第 4 项"现已被分解为三个独立的、各自可验证的移植遗漏（FP 豁免 / ir_patch_code /
 exitgroup 表基址），而不是单一的"栈帧模型缺陷"。这为后续系统性修复提供了明确清单。
+
+## 6. 第①+②项修复尝试的结论（实验性，已回退）
+
+按用户确认，尝试了两项修复：
+- ② `ir_patch_code` 的 LoongArch 正式实现：扫描 `lu12i.w/ori/lu32i.d/lu52i.d + jirl r0,rd,0`
+  地址加载序列，重建 64 位地址，匹配 from_addr 后用 to_addr 重写立即数。已验证可编译、
+  消除 `U ir_patch_code`。
+- ① `zend_jit_ir.c:2911` 加 LoongArch 豁免保留 IR_USE_FRAME_POINTER。
+
+并额外试了 exitgroup 表基址的绝对地址加载方案（替代 `addi.d tmp,r0,0`）。
+
+**结果：未收敛，全部回退。**
+- tracing 模式：从"崩溃"变成"挂起"（CPU 118% 死循环在 execute_ex）
+- function 模式：仍 SIGSEGV
+- JIT off：正常
+- 插桩确认 `zend_jit_trace_exit(exit_num=512)` 反复调用；表基址改动未改变 exit_num，
+  说明 512 不是（至少不主要是）exitgroup 索引计算错误的产物，可能是合法的大 trace exit 编号
+  （exit points 是全局编号）。
+
+**结论修正**：exit_num=512 不宜再当作"表基址错误"的证据。真正让 guard 反复 deopt 的原因
+仍未定位。三项实验性改动已全部回退，源码树回到 4 提交干净状态。
