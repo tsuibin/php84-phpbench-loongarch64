@@ -162,3 +162,51 @@ objdump -D -b binary -m loongarch64 /tmp/jit-code-N.bin
 # 取 core
 coredumpctl dump <PID> -o core && gdb php core -ex 'info registers pc ra r20 r23'
 ```
+
+## 5. IR 框架中 IR_USE_FRAME_POINTER (bit 11) 清除点的定位
+
+### 5.1 精确位置（确定）
+
+全框架**唯一**清除 bit 11 的地方在 `zend_jit_ir.c:2911`，`zend_jit_ir_compile()` 内、
+`ir_match(ctx)` 之后：
+
+```c
+ir_match(ctx);
+#if !defined(IR_TARGET_AARCH64)
+    ctx->flags &= ~IR_USE_FRAME_POINTER; /* don't use FRAME_POINTER even with ALLOCA, TODO: cleanup this ??? */
+#endif
+ir_assign_virtual_registers(ctx);
+```
+
+`zend_jit_ir.c:2764/2767` 为 aarch64 和 LoongArch 都设置了 `IR_USE_FRAME_POINTER`，
+但只有 aarch64 被上面的 `#if` 豁免。LoongArch 移植时加了"设置"、却漏加"豁免"，
+于是 codegen 阶段 bit 11 被清掉，epilogue 退回 sp 相对寻址——这正是 aarch64 不崩、
+LoongArch 崩的结构性差异，也解释了此前 `JIT_COMP`(b09900) 与 `JIT_EPI`(b09100)
+差 0x800 的现象。
+
+### 5.2 验证 FP 豁免时连锁发现的两个遗漏（实验性改动均已回退）
+
+加 FP 豁免后行为从"崩溃"变成"挂起"，暴露了两个此前被崩溃掩盖的移植遗漏：
+
+1. **`ir_patch_code` 没有 LoongArch 实现**（`ir/ir_patch.c`）：该文件只有
+   x86/x64 和 aarch64 两个分支定义 `static int ir_patch_code()`，公共 `ir_patch()`
+   无条件调用它，导致 opcache.so 里 `U ir_patch_code`。调用链
+   `zend_jit_link_side_trace()`（zend_jit_ir.c:17294）→ `ir_patch()` 触发延迟符号解析，
+   glibc 在构造 "undefined symbol" 异常时 malloc 锁重入死锁（栈：
+   `_dl_lookup_symbol_x` → `__GI__dl_exception_create_format` → `malloc` → `__lll_lock_wait_private`）。
+   加临时 stub 消除符号后，程序从链接器死锁变为进入 `zend_jit_trace_exit`。
+
+2. **`ir_emit_exitgroup` 的 exit point 表基址错误**（`ir_loongarch64.dasc`）：
+   - aarch64：`adr tmp, <1` 取表基址 → `sub tmp, lr, tmp` → `lsr #2` 得 index
+   - LoongArch：`addi.d tmp, r0, 0`（基址填 0）→ `sub tmp, lr, 0` → `srli #2`，
+     得到的是完整 64 位地址右移 2，不是 exit index
+   - 实测 `zend_jit_trace_exit(exit_num=512)`，用它索引 `t->exit_info[512]` 严重越界
+   - 试用 BL trick 正确取表基址后，程序不再崩但挂起在 `execute_ex`（r20 残留 512），
+     说明还有后续问题未收敛
+
+### 5.3 状态与结论
+
+所有实验性改动（FP 豁免 / ir_patch stub / exitgroup BL trick）已回退，源码树回到
+4 个已固化提交的状态，可编译、`opcache.jit=off` 正常。
+"第 4 项"现已被分解为三个独立的、各自可验证的移植遗漏（FP 豁免 / ir_patch_code /
+exitgroup 表基址），而不是单一的"栈帧模型缺陷"。这为后续系统性修复提供了明确清单。
