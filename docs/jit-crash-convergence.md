@@ -294,3 +294,38 @@ caller 是 `0x7f650` 而非 stub 路径的 `0x84734`。
 
 本轮所有插桩（JIT_DUMP_CODE / JIT_ADDRLOG / JIT_SNAPLOG / dispatch 表基址实验）
 已全部清除，源码树从 GitHub 4 提交状态恢复，可编译、JIT off 正常。
+
+## 8. 决定性分层：SIGSEGV 只是表层，深层是 guard 反复 deopt
+
+接 §7，进一步用 JIT_STUBLOG 插桩把 `0x5a0` 精确归属：
+
+```
+JIT_STUBENTRY JIT$$trace_halt entry=0x...5a0 size=48
+JIT_STUBADDR stub=JIT$$trace_exit val=0x...5a0   ← trace_exit 的 guard target
+```
+
+`0x5a0` 就是 `JIT$$trace_halt` stub 的入口(不是随机的 padding——不同运行中该地址
+有时是合法指令、有时因对齐落在 `.word 0`,这正是"间歇性"的来源)。guard 跳到它是**正确的**;
+崩溃是因为 trace_halt 的 epilogue 用 **sp 相对**(`ld.d $s0,$sp,264 ...`),而
+`IR_USE_FRAME_POINTER` 在 `zend_jit_ir.c:2911` 对 LoongArch 被清掉(只有 aarch64 豁免),
+导致 epilogue 没有稳定的 fp 基址。
+
+**关键实验：只做两个必需修复**
+1. `zend_jit_ir.c:2911` 加 LoongArch 豁免 → 保留 IR_USE_FRAME_POINTER,epilogue 改为 fp 相对
+2. `ir_patch.c` 实现 LoongArch 的 `ir_patch_code`(否则加 FP 后走到 side-trace 链接会
+   因 `U ir_patch_code` 在 glibc 延迟符号解析时死锁)
+
+结果(确定性,可复现):
+- **SIGSEGV 完全消失** —— 栈越界问题被 FP 相对寻址解决,证明 §7 的栈分析正确
+- **但变成 CPU 118% 的死循环**:`zend_jit_trace_exit` 被反复调用,回到 `execute_ex`
+  后又进 trace、guard 又失败 —— **guard 反复 deopt 的活锁**
+
+**分层的最终结论**:
+- 表层(SIGSEGV):sp 相对 epilogue + guard 到达时 sp 状态不对 —— 由 FP 豁免修复
+- 深层(活锁):guard 条件反复判定失败,trace 无法稳定执行。这与 aarch64 语义对比
+  应指向 `ir_emit_guard_cmp_int` / CMP_FLAG 的比较实现(LoongArch 无传统 flags,
+  用 `slt`+`CMP_FLAG` 模拟),是独立于栈帧的又一处代码生成缺陷。
+
+**状态**:两项实验性修复已回退(因为活锁仍不可用),源码树恢复 GitHub 4 提交干净状态,
+可编译、JIT off 正常。本轮把崩溃彻底分成两个独立层次,为后续修复明确了顺序:
+先 FP 相对(已验证消 SIGSEGV),再攻 guard/deopt 活锁。
