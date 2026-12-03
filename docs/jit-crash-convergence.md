@@ -579,3 +579,50 @@ LoongArch 改用真正的 fp(r22) 后，残留的只是 r22（普通 callee-save
 **当前状态**：源码树保留 6 个已提交修复 + 本次 FP 映射修复（共 7 处），
 无插桩、可编译、JIT off 正常。JIT on：全部 10 个 iso workload 稳定通过；
 仅实例方法密集循环仍有独立 refcount 堆破坏待修。
+
+## 15. 第二轮收敛：ABI 寄存器集修正 + $this 双释放根因（2026-12-04）
+
+### 15.1 按官方 ABI 修正寄存器集（已提交 270a5209）
+
+用户提供了 LoongArch ELF ABI 官方文档，核对后修正两处照抄 aarch64 的错误：
+- `IR_REGSET_SCRATCH`: R0-R18/F0-F7/F16-F31 → R0-R21/F0-F23（caller-saved）
+- `cc->preserved_regs`: R19-R30/F8-F15 → **R22-R31/F24-F31**（callee-saved）
+  原集合漏掉 R31(s8)、错把 F8-F15(caller-saved)当保留、漏掉 F24-F31(fs0-fs7)。
+
+验证：全部 10 个 iso workload 各 12 次 ok=12/12。
+
+### 15.2 $this 双释放 — 根因精确锁定（未修，需上游/深度改造）
+
+gdb watchpoint 追踪 `$c` 对象引用计数，序列：
+```
+1→2  ZEND_INIT_METHOD_CALL (VM，正确加引用)
+2→1  zend_leave_helper_SPEC  ← 从 JIT 代码 0x7fffe00008c0 调用（JIT 已释放 $this）
+1→0  zend_leave_helper_SPEC  ← 从 execute_ex(VM) 调用，同一 execute_data → 提前释放！
+0→1  zend_objects_store_del → free_obj 写已释放内存 → 堆破坏
+```
+铁证：两次 leave 的 `execute_data` 完全相同（0x...30a0），
+第二次时 `EG(current_execute_data)` 已是 prev(0x...3020)，但 `execute_ex` 的
+局部 `execute_data` 仍是旧帧 → VM 用旧帧重派发 RETURN → 二次 OBJ_RELEASE($this)。
+
+**根因**：`ir_loongarch64.dasc` 的 `int_ret_reg = IR_REG_R0`（零寄存器）。
+- VM 为 CALL 模式（`HAVE_GCC_GLOBAL_REGS` 未定义），opcode handler 返回
+  int 状态码：`0=ZEND_VM_CONTINUE / 1=ENTER / 2=LEAVE / -1=RETURN`。
+- `zend_jit_leave_func`（zend_jit_ir.c:2564）在调用 RETURN handler 后生成
+  `ir_RETURN(ir_CONST_I32(1))`（ENTER）。
+- 但 `ir_emit_return_int` 用 `ret_reg=int_ret_reg=R0` 写返回值 → 写进零寄存器被丢弃，
+  `$a0`(R4) 保留 handler 返回的 0(CONTINUE) → `execute_ex` 收到 CONTINUE，
+  不重载 `execute_data=EG(current_execute_data)` → 用旧帧重派发 → 双释放。
+- 对照 aarch64 `int_ret_reg=X0`（真寄存器）无此问题。
+
+**尝试但失败（已全部回退）**：
+- `int_ret_reg` R0→R4（全局）：JIT 寄存器分配把 R4 同时当参数/返回，
+  `ir_emit_arguments` 覆盖 → 活锁/段错误。
+- 仅在 `ir_emit_call_ex`/`ir_emit_exitcall`/`ir_emit_return_int` 里特判 R4：
+  同样破坏 JIT 内部调用约定，workload 崩溃。
+结论：R0 是移植者刻意的哨兵，但代价是 VM 状态码丢失；彻底修复需要让
+`int_ret_reg` 成为真实寄存器并同步改造分配器对 arg0/ret 重叠的处理
+（像 aarch64 X0 那样），属于较大改造，留待后续。
+
+**当前稳定状态**：源码树保留 8 处修复（6+FP 映射 2+ABI 寄存器集 1），
+无插桩、可编译、JIT off 正常、JIT on 全部 10 workload 稳定通过；
+仅实例方法密集循环（bench 的 arithmeticLoop）仍有独立 `$this` 双释放堆破坏。
