@@ -2126,3 +2126,35 @@ entry → handler 循环 → leave(a0=-1) → 函数尾声返回 zend_call_funct
 - 落点更可能在 JIT deopt 出口或 helper 返回路径，而非 zend_call_function 边界
 
 **状态**：仍是假设性收敛，不修复、不重建、不新增结构。源码干净 bit 5/5。
+
+
+## 36. 追 ENTER 产生者与 EG 设置顺序（2026-12-04）
+
+§35 收敛：H260 是下次 callback 执行期间的 ENTER(a0=1)，EG 此时已是 internal 帧。
+本轮追：谁产生 ENTER、谁把 EG 改成 internal、两者顺序。严格在 handler 入口观察，
+不从崩溃后寄存器反推。
+
+
+### 36.1 ENTER 产生者追踪 —— 误读排除，仍未钉死
+
+**排查过程**：
+1. func_trace_helper 条件断点 `a0->func->type==1` 命中 a0=internal 帧 —— 但 backtrace
+   显示 #0 是 execute_ex+72（崩溃点），说明条件在 **SIGSEGV 后求值**，a0=internal 是
+   崩溃现场寄存器，**不是 func_trace_helper 的真实入口参数**。
+2. 严格在 +76 dispatch 处观察：func_trace_helper 被调用时 a0=0x...3020（外层帧），正常。
+3. 条件断点 `+76 s0==internal` 从未命中 —— s0 变 internal 发生在 +88 reload 之后，
+   不是 +76 dispatch 时。
+
+**结论**：之前的"func_trace_helper 用 internal 帧调用"是条件断点崩溃后求值的误读，排除。
+ENTER 产生者仍未钉死 —— 多次尝试都因"崩溃后寄存器求值"或"条件断点时序"产生假象。
+
+**稳定事实（不依赖崩溃后寄存器）**：
+- 每次 callback = 独立 execute_ex(Cn)，函数尾声正常返回
+- leave 返回 a0=-1（正常）
+- 异常 H260：a0=1(ENTER) + EG=internal 帧 → +88 reload → opline=0 → 崩
+- s0 变 internal 在 +88 reload 之后
+
+**方法论教训（再次确认）**：对涉及崩溃的现场，条件断点若在 SIGSEGV 后求值，
+读到的寄存器是崩溃残留，不能作为路径证据。必须用崩溃前无条件断点 + 逐次计数。
+
+**状态**：假设性收敛，未修复、未重建、未新增结构。源码干净 bit 5/5。
