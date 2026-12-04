@@ -880,3 +880,90 @@ func/opline/call 靠后续补全,但这条回调路径没补全。
 (`ir_ADD_OFFSET(func_ref, offsetof(zend_closure,func))`)和 cache_slot func_ref 加载处
 加 JIT_DUMP,确认 func_ref 到底是哪个值;但注意 func 随布局浮动更像"未写入残留",
 应优先检查延迟帧在 callback 路径是否完全跳过了 func/opline/call 的写入。
+
+## 22. 硬件写观察点 + 帧分配追踪（2026-12-04）—— 崩溃帧从未被初始化
+
+按用户 GDB 方案，不重建、不改生成器，做三项观察。
+
+### 22.1 GDB 硬件观察点在此环境可靠（先验证）
+
+对正常帧 ex=0x7ffff7213120 的 func 字段(+0x10)设 `watch -l`：
+抓到 `i_init_func_execute_data`(zend_execute.c:4207) 写入 `0→0x7ffff7ff...`。
+确认硬件观察点工作正常。
+
+### 22.2 铁证：崩溃帧 func/opline/call 从未被写入
+
+对崩溃帧 `0x7ffff72130b0` 的三个字段设观察点：
+- `*(long*)(crash+16)` = func 字段
+- `*(long*)(crash+0)` = opline 字段
+- `*(long*)(crash+8)` = call 字段
+
+从 `starti`(进程第一条指令) 设 watch，直到崩溃 —— **三个观察点全部从未触发**，
+但崩溃时 func 已是 `0x120957b40/b60`、opline/call 为 0。
+对照正常帧 func 能被 watch 抓到写入。
+
+结论：**崩溃帧的 func/opline/call 从来没有被任何指令写过的**——它们是 VM stack
+上的残留内存。JIT 把这块内存当 execute_data 交给 execute_ex，却没有任何初始化。
+
+### 22.3 该帧不是从 execute_ex 入口进入的
+
+条件断点 `break execute_ex if $a0==0x...30b0` 在入口**从未命中**，但崩溃时
+`$a0=0x...30b0`，PC=`execute_ex+72`(handler 分派 `OPLINE->handler`)。
+栈回溯显示调用链完整：`zend_call_function:1026 → zend_execute_ex(call) → execute_ex`。
+即：帧是 zend_call_function 传进来的，但 execute_ex 入口没见过它 —— 说明 JIT
+在 execute_ex 执行过程中（trace 内部/退出重入）切换了 `$a0` 到这个未初始化帧。
+
+### 22.4 vm_stack_top 追踪：崩溃帧从未被 push_call_frame 分配
+
+`executor_globals=0x1208cbb40`，`vm_stack_top` 在 offset 456=0x1c8 → `0x1208cbd08`。
+watch 到 vm_stack_top 只在 `0x7ffff7213120` 与 `0x7ffff7213190` 间往复（每次
+`zend_vm_stack_push_call_frame_ex` func=0x7ffff727c038 正确分配，line 1088 回退）。
+帧地址关系：
+```
+外层 execute_ex 帧   base+0x20  (0x...3020)
+崩溃帧               base+0xb0  (0x...30b0)  ← 比正常分配的最小 vm_stack_top 还低 0x70
+正常闭包帧           base+0x120 (0x...3120)
+```
+崩溃帧 `0x...30b0` **从未出现在 vm_stack_top 的分配序列里**，是 JIT 用错误栈槽
+偏移算出的地址（在外层帧 +0x90 处，正常帧下方 0x70）。
+
+### 22.5 综合结论与当前假设
+
+崩溃帧不是标准 init 创建的、不是 push_call_frame 分配的、三个关键字段从未被写入、
+execute_ex 入口没见过它 —— 它是 **JIT 内联/延迟调用路径用错误栈槽偏移算出的
+未初始化帧**，被 execute_ex 当作有效 execute_data 消费。
+
+当前假设（待验证，不直接修）：`zend_jit_save_call_chain` 建立延迟调用链后，
+array_map 闭包回调路径未完成 func/opline 补全、且用错了帧地址（栈槽偏移），
+帧即被消费。注意 `func` 值随布局在 b40/b60 间浮动 0x20，符合"栈槽残留/寄存器复用"
+而非"某条指令主动写 JIT buffer 地址"。
+
+**下一步**：反汇编 JIT 生成代码中 `jit_SET_EX_OPLINE` / 内联封装的栈槽计算，
+确认 frame 地址的来源偏移；对照直接闭包调用路径（完整 push frame）的差异。
+暂不采用无条件 flush（用户指示：先钉死再修）。
+
+
+### 22.6 补充：execute_ex 入口 func 正确，崩溃时 ex 被切换
+
+- 在 `zend_execute_API.c:1026`(zend_execute_ex 调用点)逐次检查：`call=0x...3120`、
+  `call->func=0x7ffff727c038` 始终正确。
+- `execute_ex` 入口断点：ex=0x...3120(正确)。
+- 但崩溃时 `$a0=$s0=0x...30b0`，PC=`execute_ex+72`，反汇编：
+  ```
+  execute_ex+64: ldptr.d $t0, $s0, 0    // 取 opline → 0
+  execute_ex+72: ldptr.d $t0, $t0, 0    // 解引用 NULL → SIGSEGV
+  ```
+  s0(保存 ex 的寄存器)在 execute_ex 执行期间被 JIT 代码从 0x...3120 改成了
+  未初始化的 0x...30b0。
+
+**结论修正/强化**：不是"zend_call_function 传入坏帧"，而是 **JIT trace 在
+execute_ex 内部执行时，把保存 execute_data 的 s0 寄存器切换到了一个错误的栈槽
+(0x...30b0，外层帧+0x90，正常帧下方 0x70)**，该栈槽从未被初始化(func/opline/call
+全程无写入)，随后 handler 分派解引用 NULL opline 崩溃。
+
+`func` 随布局在 b40/b60 间浮动 0x20，与"栈槽残留/寄存器复用"一致。
+
+**下一步**：定位 JIT 代码里改 s0 的那条指令 —— 在 `zend_execute_API.c:1026` 之后
+对内层 execute_ex 用 stepi/硬件断点跟踪 s0 从 0x...3120 → 0x...30b0 的时刻，
+反汇编其前文，确认是哪条 JIT 生成指令(可能对应 func_ref 计算或延迟帧切换)。
+暂不采用无条件 flush。
