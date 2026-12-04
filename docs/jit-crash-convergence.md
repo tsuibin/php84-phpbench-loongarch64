@@ -626,3 +626,40 @@ gdb watchpoint 追踪 `$c` 对象引用计数，序列：
 **当前稳定状态**：源码树保留 8 处修复（6+FP 映射 2+ABI 寄存器集 1），
 无插桩、可编译、JIT off 正常、JIT on 全部 10 workload 稳定通过；
 仅实例方法密集循环（bench 的 arithmeticLoop）仍有独立 `$this` 双释放堆破坏。
+
+## 16. 决定性修复：$this 双释放 / zend_mm_heap corrupted 已解决（2026-12-04）
+
+按用户提供的官方 lapcs ABI 规范确认：整数返回值在 `$a0`($r4)。
+根因（§15.2）是 `int_ret_reg=R0`（零寄存器占位符）导致 JIT 的 `ir_RETURN(1/2/-1)`
+VM 状态码被写进零寄存器丢弃，$a0 残留 0(CONTINUE) → VM 用旧帧重派发 → 双释放。
+
+### 修复（已提交 d47aa428）
+
+**surgical fix**：保留 `int_ret_reg=R0` 作为寄存器分配器的占位符不变（避免全局改 R4
+引起的分配器 arg0/ret 冲突活锁），只在 `ir_emit_return_int` 中，当 `ret_reg==R0` 时，
+**直接发射原始指令写 $a0(r4)**：
+- 常量返回值：`addi.d r4, r0, #val`（12 位内）或 `ir_emit_load_imm_int(..., R4, val)`
+- 寄存器返回值：`or r4, Rr(op2_reg), r0`
+- 溢出/spilled：`ir_emit_load(..., R4, ...)`
+
+同时加 `dasm_State **Dst = &data->dasm_state;` 声明（dasc 指令需要）。
+
+### 验证
+
+- `br1.php`（实例方法密集循环，此前 100% `zend_mm_heap corrupted`）：**20/20 通过**
+- `jit-bench-inline.php` 的 arithmeticLoop（此前必崩）：8/8 通过
+- callmode func/method/static：各 10/10 通过
+- 全部 10 个 iso workload：各 6/6 通过
+- tp 寄存器正确
+
+### 剩余：arrow function 闭包 op_array use-after-free（独立 bug）
+
+完整 `jit-bench-inline.php` 仍崩，隔离后只有 `arrayMap`（`array_map(fn($x)=>$x*2,...)`）触发。
+core 证据：崩溃在 `execute_ex+72` 的 `ldptr.d $t0,$t0,0`（取 opline handler），
+`execute_data->opline=0x0`、`func->op_array.opcodes=0x0` —— 箭头函数的 op_array 已被释放/清零。
+最小箭头函数、箭头函数+array_map、箭头函数在方法内**单独都通过**；
+必须完整 6 方法类 + 全 subject 预热才触发，是 JIT 持有已释放 op_array 指针的闭包生命周期问题。
+与 `$this` 双释放、TLS 均无关，需另案处理。
+
+**当前稳定状态**：源码树 9 处修复，无插桩、可编译、JIT off 正常、JIT on 主路径稳定；
+仅箭头函数密集场景（bench 的 arrayMap）有独立 use-after-free。
