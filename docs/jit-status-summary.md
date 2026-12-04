@@ -57,8 +57,8 @@
   "入口帧=Cn、leave 完成、返回值已交付、本层由 zend_call_function 建立、
   本层不再拥有 caller 执行权"→ 结束 execute_ex 返回调用者。
   **明确不是**"ENTER+internal EG 就退出"。落点待定，可能需要 callback 上下文标记。
-- **2B（挂起）**：helper 返回路径未写 $a0 —— 已基本排除（leave 返回 -1、
-  快路径 1 都是合法状态码）。
+- **2B（候选已挂起）**：helper 返回路径未写 $a0 —— 崩溃路径未支持，但**不等于完全排除
+  所有 ABI 问题**。leave 返回 -1、快路径 1 都是合法状态码，暂挂起。
 - **不做**：通用 execute_ex ret==2 加 internal 判断、改 zend_jit_leave_func、
   zend_call_function 后无条件返回、合并 ovf 线。
 
@@ -82,3 +82,26 @@
   `tsuibin/php84-phpbench-loongarch64`（报告）
 - 报告：`jit-crash-convergence.md`（§1–§34）、`phpbench-full-comparison-report.md`、本文件
 - 基线快照：`~/jit-baseline-20261204/`
+
+
+## 8. 收尾声明（2026-12-04）
+
+用户决定：**到此收尾，不新增公共结构，不写具体补丁**。本状态作为下一阶段交接基线。
+
+2A 仅定义语义，不实施症状判断（不是"ENTER + internal EG 就退出"）。它要求当前执行层
+确由 zend_call_function 建立、入口 closure 已完成 leave、返回值已交付、本层不再拥有
+caller 执行权。现阶段**不新增公共 callback 标记**。
+
+**窄未决点**（保留，不影响收尾）：H251 已实际返回 zend_call_function，H260 又位于同一
+callback 栈层。需确认 H260 是"下一次 callback 执行中的 ENTER（EG 已被置 internal）"，
+还是"某次执行完成后未真正重新进入函数、在同一循环里接续"。这决定将来 2A 需要
+"完成标记"还是查 ENTER 产生者与 EG 设置顺序。
+
+重启 2A 实现前的落点查找顺序：
+1. 现有 execute_data 标志位是否已有"本帧完成/不继续 caller"状态；
+2. zend_call_function 能否用局部变量保存 callback 执行上下文（不扩展公共结构）；
+3. leave/return 路径是否已有结果交付/帧完成事件可局部处理；
+4. 以上都无法安全表达时，才评估新增结构字段并单独写变更说明。
+
+交付物状态：已修问题独立保留；callback 问题保留完整证据链 + 2A 语义草案；
+2B 标为"候选已挂起"；ovf 线独立调查；基线干净、不重建、不应用补丁。
