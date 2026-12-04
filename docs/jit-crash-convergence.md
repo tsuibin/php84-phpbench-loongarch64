@@ -1293,3 +1293,37 @@ zval 类型正确（IS_LONG=4），但 guard 仍反复 exit。偏向：
 - 或 exit map 对应错（stub 路径无 deopt，`zend_jit_trace_exit` 未命中是线索）
 
 **未做**：不扩大 d47aa428、不改 xor/addi、不合并 ovf、不重建。guard 若修好不等于回调崩溃修好。
+
+
+### 26.2 重要定性修正：8 次 exit 不是"守卫错误",且 guard 逻辑正确
+
+**A. guard 机器码现场（JIT 代码 0x7fffe0001184）**：
+```
+ld.bu      $a0, $s0, 88        ; 读 execute_data+88 (0x58) 的 CV0 type
+bstrpick.d $a0, $a0, 7, 0      ; 低 8 位
+li.d       $t8, 4              ; IS_LONG
+slt        $s6, $a0, $t8       ; flag = (type < 4)
+beqz       $s6, 0x...11a8      ; type>=4 → 继续 MUL（不 exit）
+```
+- type=IS_LONG(4) → `slt 4,4=0` → beqz 跳转 → 继续，**守卫正确**。
+- 真实运行时 type=4（watch 证实，zend_call_function:927 写入后恒为 4）。
+- **守卫实现是 `type<4`（LT），不是 IR 显示的 `EQ(type,4)`** —— 又是 fused compare
+  与 IR 表述不一致，但本例语义恰好正确（继续），不是 bug。
+
+**B. 8 次 exit 的真实含义（推翻 §25.4 的"守卫反复误失败"）**：
+- `jit_debug=32768` 的输出**总共只有 8 行**（全是 exit，无 done，因为崩了）——
+  这 8 次 exit 集中在程序开头，是正常的 trace 预热退出
+- exit_counters=4/8/16/100/1000 **都是恰好 8 次 exit 且都崩**
+  → exit 次数与阈值无关，8 次是固定的类型守卫退出模式
+- exit_counters=1/2 时 **0 次 exit** 且编译 **$main 外层循环 trace**（closure trace 不编译）
+- exit_counters≥4 时编译 **closure side trace**，8 次 exit 后崩
+
+**修正后的定性**：
+不是"类型守卫错误导致 deopt"。真实差异是 **trace 选择**：
+- ec=1/2：$main 外层 trace 先编译，closure 循环全程在 JIT 内（0 exit），安全
+- ec≥4：closure side trace 编译，经历 8 次正常 exit（deopt 回 VM）后，
+  某次 callback 调用的 zend_call_function 以 array_map internal 帧进 zend_execute_ex 崩溃
+
+**当前判定**：exit/deopt 本身正常（守卫正确、type 正确）；问题是 deopt 重入后的
+调用链状态。§25.4 "类型守卫反复失败"的定性**撤回**。ovf 线的"守卫失败"现象
+也可能需重新审视（但两线仍不合并）。
