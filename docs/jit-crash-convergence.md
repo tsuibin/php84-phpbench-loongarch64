@@ -1876,3 +1876,44 @@ ra=zend_call_function:1026、本层不再拥有 caller 执行权",在 zend_call_
 执行边界处理。不在通用 execute_ex ret==2 分支加 internal 判断。
 
 **状态**: 不修复、不重建、不合并 ovf。源码干净 bit 5/5。
+
+
+## 33. a0 写入者窄核实 + 形态 2 草案（2026-12-04）
+
+表述修正：a0=ex 指针是**直接现象**，不是已确认根因。已确认的是该执行层
+（execute_ex(Cn), ra=zend_call_function:1026）在完成 Cn 后不应继续消费 caller。
+待核实：异常 a0 是被哪条指令写进来的。
+
+
+### 33.1 a0 写入者抓到（GDB 反汇编实证）
+
+对内层 execute_ex(s0=Cn)的 func_trace_helper 单步+反汇编，抓到 a0 的两条路径：
+
+**counter>0 快路径**（0x7ffff713e140 起）：
+```
+blez $t0, +112        # counter>0 不跳
+ldptr.d $t0, $t2, 0   # 取原 handler
+jr $t0                # tail-call 跳转，不写 $a0，不 ret
+```
+a0 保持函数入口的 ex 指针（0x...3120）被带到原 handler。
+
+**counter<=0 慢路径**（0x7ffff713e160 起）：
+```
+bl zend_jit_trace_hot_root
+slti $t0, $a0, 0; sltui $a0, $t0, 1; maskeqz $t0, $t1, $t0; or $a0, $a0, $t0
+ret
+```
+hot_root>=0 → a0=1；hot_root<0 → a0=-1。这里正确写了 VM 状态码。
+
+**结论**：a0=ex 指针来自 func_trace_helper 的**快路径 tail-call**——它 `jr $t0` 到原 handler
+时没有设置 $a0（保留 ex 指针作为入口参数）。如果原 handler（可能是 JIT trace）也
+不写 $a0 就返回，execute_ex+80 收到的 a0 就是 ex 指针 → 非0非负 → +88 reload。
+
+**但注意**：这是"helper 快路径 tail-call 不写 a0"的通用行为，正常 callback 也应如此。
+为什么正常路径没崩？需确认：正常 callback 快路径 tail-call 到的原 handler 是否写了 a0，
+或正常路径 counter 总是<=0 走慢路径。**这一点仍需核实，不能过度解读。**
+
+**表述纪律**：a0=ex 指针是直接现象；快路径 tail-call 是已实证的机制；
+"这是否就是崩溃根因"仍需对照正常 callback 的同点行为。
+
+**状态**：不修复、不重建、不合并 ovf。源码干净 bit 5/5。
