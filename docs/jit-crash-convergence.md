@@ -1999,3 +1999,73 @@ ENTER 状态码期望 EG 是可执行的 user 帧，实际却是 internal 帧。
   应走 RETURN(-1) 退出，而非 ENTER(1) 接续
 
 **状态**：不修复、不重建、不合并 ovf。源码干净 bit 5/5。
+
+
+## 34. H260 执行归属极窄追踪 + 2A 假设性草案（2026-12-04）
+
+草案首页声明：本草案不是"遇到 ENTER + internal EG 就退出"的补丁；
+它只适用于确认 H260 属于已完成 closure 的 callback 执行层。
+先追踪 H251~H260 的层级归属（用栈帧/sp 区分是否同一函数调用）。
+
+
+### 34.1 H260 归属确认
+
+GDB 实证：
+- execute_ex(Cn) 入口: sp=0x...f2d0, ra=zend_call_function:1026, EG=Cn（每次都正确）
+- execute_ex(Cn) **确实通过函数尾声 +164 返回** zend_call_function:1026（RET1/RET2 确认）
+- H260 栈: sp=0x...f2b0, fp=0x...f2d0, 栈上 0x12040cfc0（zend_call_function:1026）
+  → **H260 仍是入口为 Cn、ra=zend_call_function:1026 的 callback 内层执行层**
+
+结论：**情况一**。H251~H260 都属于 zend_call_function 建立的 callback 执行层;
+H251 是某次 leave 返回(execute_ex 正确 return),H252 是新的 execute_ex(Cn) 调用。
+每次 callback 都是完整"进入→执行→leave→函数尾声返回"循环。
+
+但崩溃那次: leave 把 EG 改成 internal 后,execute_ex 没有走函数尾声退出,
+而是继续循环 → a0=1(ENTER) + EG=internal → +88 reload → 崩溃。
+与 §33.3 finish 实验(a0=-1 正常退出)的差异,可能是特定迭代的时序/状态差异,
+尚未精确定位是哪条路径让 leave 后没退出。**这正是 2A 草案要覆盖的点,但不能用症状判断。**
+
+### 34.2 2A 假设性补丁草案（首页声明）
+
+**首页声明**：本草案不是"遇到 ENTER + internal EG 就退出"的补丁。
+它只适用于确认"当前执行层是 zend_call_function 建立的 callback 层、
+且该层已完成 closure leave、返回值已交付"的场景。
+
+**假设**：崩溃那次 execute_ex(Cn) 在 leave 后未走函数尾声退出，
+而是落入 +88 reload 用 internal 帧继续。若能为 callback 执行层建立
+"本层 closure 已完成"的上下文标记，则在该点退出。
+
+**概念实现**（不新增公共结构，优先用现有 VM 状态）:
+```
+enter_callback_execution(call):
+    execution_frame = call        // Cn
+    result_delivered = false
+
+during execute_ex(Cn):
+    // leave/return 路径完成时设置 result_delivered = true
+    // EG 已被 leave 恢复为 Cn->prev
+
+callback boundary check（在完成 leave 后、+88 reload 前）:
+    if (current execution belongs to this callback context &&
+        execution_frame completed &&
+        result_delivered &&
+        current layer does not own caller execution):
+        // 结束本次 execute_ex,回到 zend_call_function
+        return to zend_call_function
+    // 否则维持现有 VM 接续
+```
+
+**明确不做**：
+- 不写 `if (ret==1 && EG->func->type==ZEND_INTERNAL_FUNCTION) return`
+- 不写 `if (ret==ENTER && EG->opline==NULL) return`
+- 不改通用 execute_ex 的 ret 分派点
+- 不在 zend_call_function 后按 EG 状态无条件兜底
+
+**落点候选**（待确认）:
+1. zend_call_function 执行边界，配合显式 callback 上下文标记
+2. leave/return 路径设置一个"本 callback 帧已完成"标记，边界检查它
+
+**风险**:解释器核心可能没有现成的"本 callback 层已完成"状态，需要新增标记；
+但用户要求不先改公共结构，所以本草案只定义语义，不指定具体字段。
+
+**状态**：假设性草案，未改源码。2B 挂起。
