@@ -1232,3 +1232,24 @@ trace 路径缺失它。
 **下一步**：对照 exit_counters=1（安全）与 8（崩溃）两种配置下，callback leave 后
 的控制流入口差异（JIT exit stub / trace exit target），确认是哪条路径漏了收尾。
 暂不修复、不套 d47aa428。
+
+
+### 25.4 deopt 差异（最终定位方向）
+
+| 配置 | trace exit | 结果 |
+|---|---|---|
+| exit_counters=1（安全） | **0 次 exit** —— $main 外层 trace 让循环全程留 JIT | 正常 |
+| exit_counters=8（崩溃） | **8 次 TRACE 1 exit 1** —— closure 类型守卫每次 deopt | 崩溃 |
+
+exit 1 = `CV0($x):int` 守卫（closure 参数类型检查）。array_map 传入 [1,2,3] 全是 int，
+守卫本应通过，却每次都 exit。这与 §20 ovf 线"类型守卫失败导致 deopt"是同一现象。
+
+**当前定性**：closure trace 的类型守卫错误地反复 deopt；deopt 重入路径上，
+callback 返回后的控制流没有正确接续 internal call 收尾，最终在 array_map 的
+internal call 帧上按 user 帧分派崩溃。安全配置（exit_counters=1）通过"不 deopt"
+绕开了这条错误路径。
+
+**下一步**：定位 `CV0($x):int` 守卫为何对 int 值失败（§20 曾怀疑 ir_emit_cmp_int
+的 xor/addi 取反，但回退实验表明改它会破坏溢出正确性）。这是 ovf 与闭包两条线
+可能的**真正共同根因**——但用户已指示两线分开修，本轮只记录不合并。
+暂不修复。
