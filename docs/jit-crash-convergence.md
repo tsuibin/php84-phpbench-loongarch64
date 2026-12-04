@@ -1327,3 +1327,23 @@ beqz       $s6, 0x...11a8      ; type>=4 → 继续 MUL（不 exit）
 **当前判定**：exit/deopt 本身正常（守卫正确、type 正确）；问题是 deopt 重入后的
 调用链状态。§25.4 "类型守卫反复失败"的定性**撤回**。ovf 线的"守卫失败"现象
 也可能需重新审视（但两线仍不合并）。
+
+
+### 26.3 最终洞察：closure 内联执行 vs 独立 trace 执行
+
+| 配置 | trace 结构 | exit | 结果 |
+|---|---|---|---|
+| ec=1/2 | TRACE1 closure enter + **$main 循环 trace ×2**（closure 调用被内联在 $main trace 里） | 0 | 安全 |
+| ec≥4 | TRACE1 closure enter + **closure side trace**（closure 独立 trace 执行） | 8（正常预热） | 崩溃 |
+
+ec=1 时 JIT 确实编译了 trace（enabled=on, kind=5, opt_level=4），closure enter trace
+和 $main 循环 trace 都在；closure 的调用被内联进 $main 循环 trace，循环全程留 JIT，
+没有 deopt。ec≥4 时 $main 循环 trace 不被选中，closure 走独立的 side trace，
+每次 callback 经 trace exit 回 VM 再重入。
+
+**真正差异**：不是"守卫失败"，而是 **closure 回调在 tracing JIT 中是内联执行
+（安全）还是独立 trace + deopt 重入执行（崩溃）**。崩溃机制位于 deopt 重入后的
+callback 调用链状态，与 §25 的 `zend_execute_ex(internal frame)` 观察一致。
+
+**下一步**：定位 ec≥4 路径下，deopt 重入时 callback 帧的 func/opline 与
+zend_call_function 的 call 选择为何出错（pure GDB）。暂不修复。
