@@ -663,3 +663,48 @@ core 证据：崩溃在 `execute_ex+72` 的 `ldptr.d $t0,$t0,0`（取 opline han
 
 **当前稳定状态**：源码树 9 处修复，无插桩、可编译、JIT off 正常、JIT on 主路径稳定；
 仅箭头函数密集场景（bench 的 arrayMap）有独立 use-after-free。
+
+## 17. 审计修复：guard_overflow 无条件跳转（2026-12-04，提交 2f3c9814）
+
+系统性审计发现 `ir_emit_guard_overflow`（ir_loongarch64.dasc:5789）与最初的 guard_jcc
+**同类 bug**：三个分支（MUL_OV / signed / unsigned）全部发射**无条件跳转**
+`load_imm_int(INT_TMP, addr); jirl r0, ...`，完全没有检查 OV_FLAG。
+aarch64 原版是条件跳转：`beq/bne`（MUL_OV）、`bvc/bvs`（signed）、`bcc/bcs`（unsigned）。
+
+LoongArch 的 `*OV` 运算把溢出布尔写入 `IR_REG_OV_FLAG`(R30)：1=溢出，0=无溢出
+（与 aarch64 的 Z/V/C 标志极性相反）。修复为：
+```
+IR_GUARD:    beqz OV_FLAG, >skip    /* 无溢出→跳过退出 */
+IR_GUARD_NOT: bnez OV_FLAG, >skip   /* 溢出→跳过退出 */
+load_imm_int(INT_TMP, addr); jirl r0, INT_TMP, 0
+skip:
+```
+验证：溢出 workload（`$s*3`、`$s+=1e9`）输出与 JIT off 完全一致，10/10 通过；
+全部 10 个 iso workload 各 10/10、br1 10/10。
+
+## 18. 箭头函数闭包 use-after-free（未解决，深入定位中）
+
+最小复现：`af-am.php` = `$f = fn($x)=>$x*2;` + 循环 `array_map($f,[1,2,3])`，
+JIT on 必崩（8/8），JIT off 正常（5/5）；直接调用 `$f(5)`（`af-min.php`）则通过。
+即 bug 在**闭包作为回调传给内部函数（array_map）**的路径。
+
+JIT IR（TRACE-1 `{closure}()`）显示闭包体有 `MUL_OV(x,2) + OVERFLOW + GUARD_NOT`，
+以及 `RETURN(2)=ZEND_VM_LEAVE` 和闭包引用计数递减（`obj_refcount--`）。
+
+已排查排除：
+- guard_overflow 无条件跳转（§17）：修复后仍崩，非此因。
+- 闭包引用计数失衡：gdb watch 显示 refcount 在 2↔3 间正确波动（Jit release 与
+  zend_call_function addref 平衡），2→1→2 也正常，非多释放。
+
+core 铁证：`execute_ex+72` 的 `ldptr.d $t0,$t0,0`（取 opline handler）崩溃，
+`execute_data->opline=0x0`、`func->op_array.opcodes=0x0`（闭包 op_array 已 destroy）。
+VM 源码注释（zend_vm_execute.h:58858）"Free extra args before releasing the closure,
+as that may free the op_array" —— 说明闭包 op_array 会在 object release 时被释放。
+
+结论：JIT 在某条路径上让闭包对象被提前释放，或让 `execute_data->func` 指向了已释放
+闭包的内存；与 `$this` 双释放、TLS、guard_overflow 均无关。需要继续追踪 JIT 闭包
+trace 的 `execute_data->func` 生命周期（可能在 deopt 重入时 func 指针失效）。
+
+**当前稳定状态**：源码树 10 处修复，无插桩、可编译、JIT off 正常、JIT on 主路径
+（10 iso workload + br1 + 溢出 workload）全绿；仅箭头函数作为 array_map 回调的
+密集场景有独立 use-after-free。
