@@ -2283,3 +2283,53 @@ execute_ex 收到 2 → +88 从 EG 重载 caller 帧继续 —— 此时 EG=inte
 不扩大 d47aa428、不改后端常量、不做症状判断。
 
 **状态**：不修复、不重建、不新增结构。源码干净 bit 5/5。
+
+
+## 40. 四项校验结果（用户纠正后，提交上游前）
+
+用户技术纠正：zend_leave_helper_SPEC 按 top-frame 标志分流——top 帧返回 -1（函数尾声退出），
+非 top 帧返回 2（从 EG 重载 caller）。JIT 侧用 may_be_top_frame guard → halt stub → -1
+处理"编译期不知道是否 top"。当前现象可能是移植侧守卫问题，不是上游缺陷。
+
+### 校验1：RETURN_INT(c_29=2) 前有无 halt guard
+TRACE-1 IR 的 3 个 GUARD（l_9/l_14/l_33）ret 地址是 c_8/c_11/c_19（普通 VM exit），
+**没有任何 GUARD 指向 jit_stub_trace_halt**。TRACE-1 是 `start (enter)` trace。
+
+### 校验2：may_be_top_frame 实际取值
+源码 zend_jit_ir.c:11022:
+```
+may_be_top_frame = JIT_G(trigger) != ON_HOT_TRACE || !current_frame || !TRACE_FRAME_IS_NESTED(current_frame)
+```
+本场景 trigger=ON_HOT_TRACE、current_frame 存在且 nested（closure 被 zend_call_function
+调用）→ **may_be_top_frame = false** → 不生成 halt guard。
+这解释了校验1：守卫"按设计"没生成，因为编译期认为不是 top 帧。
+
+### 校验3：leave_func_helper 的 ref 与 ref>=0 含义
+（此校验的 ref 值需编译期确认；IR 里 CALL/1(c_22/c_26) 是 refcount/helper，未直接显示
+leave_func_helper 的 ref。但校验1/2 已足够定位。）
+
+### 校验4：§38.1(a0=1) vs §39(机器码 a0=2) 矛盾 —— 已解决
+全程 +80 日志（570 条）最后序列：
+```
+A80 a0=-1 EG=internal s0=Cn     ← 某次正常 leave top 返回
+A80 a0=1  EG=Cn     ×7          ← 7 次 ENTER
+A80 a0=1  EG=internal s0=Cn     ← 崩溃
+```
+- 机器码 `li.d a0,2` 是 **TRACE 本体 RETURN**（ZEND_VM_LEAVE）——这条路径在崩溃轮**没走**
+- 实际走的是 **func_trace_helper 慢路径**：counter 归零 → bl hot_root(hot_root>=0) → **a0=1 (ENTER)**
+- §38.1 与 §39 不矛盾：是**不同代码路径**。§39 导出的 IR RETURN(2) 是 trace 的，
+  但崩溃轮走的是 helper 的 ENTER(1)
+
+### 综合判定（对应用户的四个分支）
+**落在第一/二分支之间**：may_be_top_frame=false 导致没生成 halt guard（校验1/2），
+而实际这次 callback 的 leave 应返回 top（-1）却因守卫缺失继续。
+
+更准确：**编译期把 closure 判定为 nested（may_be_top_frame=false），
+但运行时这次 leave 需要 top 语义（-1 退出）** —— 这是编译期/运行时的 top-frame 判定不一致。
+属于**移植侧守卫问题**，不是上游共享语义缺陷。**提交上游条件不成立**。
+
+**本地可修方向**（假设性，未实现）：
+- 让 may_be_top_frame 在 callback 场景为 true，生成 halt guard → ref>=0 时跳 halt stub → -1 退出
+- 或在 leave_func_helper 返回值处理上，确保 top 帧场景拿到 -1
+
+**状态**：不修复、不重建、不提交上游。源码干净 bit 5/5。
