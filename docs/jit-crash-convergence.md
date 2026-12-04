@@ -1574,3 +1574,41 @@ opcode handler 被 `jirl` 调用时。
 **修复落点（待用户决定）**：在 JIT trace 作为 opcode handler 的入口/epilogue，
 确保 $a0（VM 状态码）被设为 0（ZEND_VM_CONTINUE）。需确认 dynasm loongarch64 的
 trace 退出代码路径。不修复、不重建。
+
+
+### 30.2 最终诚实修正（§30.1 也需修正）
+
+反复 GDB 验证后的**最准确**认知（推翻 §27-30.1 的多轮状态码推测）：
+
+**崩溃发生在 handler 分派之前，根本没调用 handler、没读状态码**：
+```
+execute_ex+64: ldptr.d $t0, $s0, 0    ; s0=ex=internal帧, opline=0 → t0=0
+execute_ex+68: move   $a0, $s0        ; a0=ex指针（仅此，不是handler返回值）
+execute_ex+72: ldptr.d $t0, $t0, 0    ; 解引用 t0=0 → SIGSEGV
+execute_ex+76: jirl   $ra, $t0, 0     ; 永远没执行到
+```
+条件断点 `$a0==0x...30b0` 在 +80 从未命中（命中时 pc 已在 +72），
+证明 a0=ex 指针是 +68 的残留，**不是 handler 返回的状态码**。
+§27 的 "-1"、§30.1 的 "a0 残留导致.reload" 都是把 +68 残留误当成 handler 返回值。
+
+**真正根因（回到 §29.1，最简单且证据最硬）**：
+1. Cn=0x...3120 正常创建，zend_execute_ex(call=Cn) 时 call/EG 都正确
+2. closure trace 执行到 RETURN → trace HALT → counter helper 返回状态码
+3. execute_ex 处理该状态码 → 执行 zend_leave_helper_SPEC → `EG(current_execute_data)=EX(prev)=internal帧`
+4. **该 execute_ex 没有退出，继续循环** → `execute_ex+88: ld.d $s0,$s1,488` 从 EG 重载 ex
+   → s0=internal 帧（opline=0）
+5. 下一轮 +64 取 opline=0 → +72 解引用 NULL → 崩溃
+
+**核心**：leave 恢复了 EG 到 internal 帧后，这个 execute_ex 循环应当退出/返回到
+zend_call_function，而不是从 EG 重载 internal 帧继续跑 user opcode loop。
+这就是用户 §29 指出的"execute_ex 消费/接续逻辑"——**执行 RETURN 后没有正确结束本帧循环**。
+
+**为什么 direct call 不崩**：direct call 不经过 zend_call_function 的 user callback 嵌套，
+closure 被 JIT 内联/直接调用；其 RETURN 后的 EG 恢复不涉及"回调到 internal 帧继续 user loop"。
+
+**修复落点（收敛到一处）**：execute_ex 在处理完 ZEND_VM_LEAVE/RETURN 状态码、
+执行 leave 恢复 EG 后，必须根据状态码决定是否退出当前循环；当前 LoongArch 移植的
+handler 状态码传递/循环接续逻辑在这个 callback 场景下让循环继续，重载了错误的帧。
+这与 §16 的 VM 状态码家族一致，但具体在 **CALL 模式 execute_ex 的 ret 处理与循环接续**。
+
+**状态**：不修复、不重建、不合并 ovf。报告 §30 记录全部修正链。
