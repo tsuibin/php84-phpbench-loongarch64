@@ -1520,3 +1520,54 @@ execute_ex 视为 ZEND_VM_RETURN → zend_leave_helper_SPEC 恢复 EG=EX(prev)=i
 - execute_ex 消费层：RETURN 后如果 EG 变成 internal 帧且当前是 callback，不应继续 user 分派
 
 **状态**：不修复、不重建、不合并 ovf。源码干净 bit 5/5。
+
+
+## 30. 证据评估：direct call vs callback 同点对照（2026-12-04）
+
+按用户要求不按"callback 嵌套吞 -1"改。优先评估 execute_ex 消费/接续逻辑，
+做 direct call 与 callback 的"同一个返回 -1 的调用点"对照：direct call 后跳到哪里，
+callback 后为什么继续循环。三组证据：
+(1) execute_ex+84 收到 -1 时的帧身份与初始帧；(2) -1 的直接 caller 与返回点；
+(3) RETURN 分支后是否跳出循环，还是从 EG 重载继续分派。
+
+
+### 30.1 决定性认知修正：不是 -1，是 JIT handler 不写 $a0 导致负指针误判
+
+**推翻 §27-29 的 "-1 状态码" 结论**：
+
+GDB 精确检查 `execute_ex+80` 的 a0 值：
+- 正常 C handler 返回：`a0=0` (ZEND_VM_CONTINUE)
+- 崩溃时：`a0 = 0x7ffff72130b0` = **ex 指针本身**（十进制 -148819792，因为 0x7fff... 作为有符号 int32 为负）
+- 不是 -1！之前的 "$a0==-1" 是条件断点在 SIGSEGV 后命中残留/误读
+
+**真正根因（反汇编 + 源码实证）**：
+```
+execute_ex+64: ldptr.d $t0, $s0, 0      ; 取 opline
+execute_ex+68: move   $a0, $s0          ; a0 = ex 指针（handler 第一参数）
+execute_ex+76: jirl   $ra, $t0, 0       ; 调用 handler
+execute_ex+80: beqz   $a0, loop         ; a0==0 → 继续
+execute_ex+84: blez   $a0, RETURN分支   ; a0<0 → RETURN
+```
+CALL 模式下 handler 用 **$a0 返回状态码**（0=CONTINUE/1=ENTER/2=LEAVE/-1=RETURN）。
+- C handler：`return 0` 会写 $a0=0 → 正常继续
+- **JIT 生成的 trace 作为 handler 是 void 返回，不写 $a0** → a0 残留 `move $a0,$s0` 的 **ex 指针**
+- ex 指针 `0x7fff...` 在 LP64 下作为**有符号数最高位为 1**（`blez` 按 64 位有符号判断）→ 被当成负数 → 走 RETURN 分支！
+- RETURN 分支恢复 `EG = EX(prev)` = internal 帧 → 循环重载 internal 帧 → opline=0 → 崩溃
+
+**这才是 LoongArch 移植的核心 bug**：JIT trace 作为 opcode handler 时，没有按 C ABI 把
+VM 状态码（0）写进 $a0。x86/aarch64 的 JIT trace 入口会正确设置返回寄存器。
+`ir_emit_return_void` / JIT trace epilogue 需要保证 $a0=0（CONTINUE）当 trace 作为
+opcode handler 被 `jirl` 调用时。
+
+**与 §16 的关系**：§16 修了 `ir_emit_return_int` 常量→$a0；但**void 返回路径**
+（JIT trace 正常结束）没有写 $a0。同一个 int_ret_reg=R0 占位符家族的第三处遗漏。
+
+**direct call 不崩的原因**：direct call 不经过 zend_call_function，闭包被 JIT 内联/直接调用，
+不走"JIT trace 作为 opcode handler 被 execute_ex jirl 调用"的路径，所以 a0 不会被残留 ex 指针。
+
+**这正是三个候选之外用户指出的第四处**：execute_ex 的返回/循环接续条件 —— 但更准确说，
+是 **JIT trace handler 的返回契约**：必须写 $a0=0。
+
+**修复落点（待用户决定）**：在 JIT trace 作为 opcode handler 的入口/epilogue，
+确保 $a0（VM 状态码）被设为 0（ZEND_VM_CONTINUE）。需确认 dynasm loongarch64 的
+trace 退出代码路径。不修复、不重建。
