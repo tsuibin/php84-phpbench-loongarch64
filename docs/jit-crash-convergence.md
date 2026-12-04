@@ -1917,3 +1917,45 @@ hot_root>=0 → a0=1；hot_root<0 → a0=-1。这里正确写了 VM 状态码。
 "这是否就是崩溃根因"仍需对照正常 callback 的同点行为。
 
 **状态**：不修复、不重建、不合并 ovf。源码干净 bit 5/5。
+
+
+### 33.2 形态 2 补丁草案（两页）
+
+**表述纪律**：a0=ex 指针是**直接现象**；已确认该层 execute_ex(Cn) 完成 Cn 后不应继续。
+a0 的确切来源尚未 100% 钉死（快路径 tail-call 是实证机制，但崩溃那次是否走它未确认——
+快路径断点未命中即崩）。
+
+---
+
+**形态 2A：callback 执行层的显式结束边界**
+
+前提：不写裸的 `if (EG != call) return`；不依据 caller 是 internal 就一刀切。
+条件（同时满足才结束本层）：
+1. 本次执行层入口帧 == call/Cn
+2. closure 已完成 RETURN/leave
+3. 返回值已交付到 call->return_value
+4. 本层栈返回地址属于 zend_call_function
+5. 本层不再负责继续执行 caller
+
+落点：zend_call_function 调用 zend_execute_ex(call) 的执行边界，
+或由 leave/return 路径设置的显式执行上下文标记。
+难点：解释器核心没有现成的"本帧已完成"局部状态，zend_call_function 事后难判断。
+→ 可能需要一个由 leave/return 路径设置的执行上下文标记，而非事后检查。
+
+**形态 2B：分派状态码返回路径修正（待抓到 a0 写入者再决定）**
+
+若确认某条 JIT/helper 返回路径没按 VM 分派 ABI 写 $a0：
+- 所有从 helper 回到 execute_ex 分派点的路径必须显式产生合法状态码；
+- 或由统一返回跳板设置状态码，不依赖调用者留下的 $a0。
+
+已实证机制：func_trace_helper 快路径 `jr $t0` tail-call 不写 $a0（传入 ex 指针被保留）。
+但崩溃那次快路径断点未命中，是否走它未确认，故 2B 暂列候选不启用。
+§16 的 int_ret_reg=R0 只列为候选，不合并判断。
+
+**不做**：
+- 不在通用 execute_ex ret==2 分支加 internal 判断
+- 不改 zend_jit_leave_func 的 2→-1（现场没经过它）
+- 不在 zend_call_function 后无条件返回
+- 不合并 ovf 线
+
+**状态**：草案，未改源码。
