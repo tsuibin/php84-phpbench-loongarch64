@@ -853,3 +853,30 @@ HAVE_GCC_GLOBAL_REGS 未定义)时 `jit_SET_EX_OPLINE` 走 `ir_CONST_ADDR(target
 加 JIT_DUMP 观察,确认 func_ref 到底是哪个常量;再据此提最小修复。
 
 ovf 线按用户指示与闭包分开,暂不合并修。
+
+
+### 21.5 精确字段对齐（sizeof(zend_execute_data)=80）
+
+崩溃帧 `execute_data=0x7ffff72130b0` 用 C 结构偏移重新核对:
+```
++0x00 opline            = 0x0                    ← 未初始化
++0x08 call              = 0x0                    ← 未初始化
++0x10 func              = 0x120957b40/b60        ← JIT buffer 垃圾(随布局浮动 0x20)
++0x18 This              = 0x0                    ← 未初始化
++0x20 This.u1.type_info = 0x0200000000
++0x30 prev_execute_data = 0x7ffff7213020         ← 唯一正确（调用者帧）
+```
+`func` 值在 b40/b60 间浮动(差 0x20)进一步证明是**未初始化残留/代码地址**,不是有效指针。
+
+正常闭包帧 `ex=0x7ffff7213120`(经 zend_init_func_execute_data 创建,func 正确),
+崩溃帧 `0x7ffff72130b0` 比它低 0x70(14 个 zval slot),是 VM stack 上另一个位置——
+即 JIT 自己 push 的"延迟帧"(RX),通过 `zend_jit_save_call_chain` 只写了 prev/EX(call),
+func/opline/call 靠后续补全,但这条回调路径没补全。
+
+闭包体 trace(TRACE-1 IR)只做 `MUL_OV($x,2)+OVERFLOW+GUARD_NOT+RETURN(2)`,
+不含调用帧构造——进一步说明坏帧来自 array_map 回调的 JIT 内联调用封装,而非闭包体本身。
+
+**下一步(用户已认可方向)**:在 zend_jit_push_call_frame 的 closure 分支
+(`ir_ADD_OFFSET(func_ref, offsetof(zend_closure,func))`)和 cache_slot func_ref 加载处
+加 JIT_DUMP,确认 func_ref 到底是哪个值;但注意 func 随布局浮动更像"未写入残留",
+应优先检查延迟帧在 callback 路径是否完全跳过了 func/opline/call 的写入。
