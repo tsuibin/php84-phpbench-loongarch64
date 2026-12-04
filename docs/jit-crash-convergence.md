@@ -708,3 +708,33 @@ trace 的 `execute_data->func` 生命周期（可能在 deopt 重入时 func 指
 **当前稳定状态**：源码树 10 处修复，无插桩、可编译、JIT off 正常、JIT on 主路径
 （10 iso workload + br1 + 溢出 workload）全绿；仅箭头函数作为 array_map 回调的
 密集场景有独立 use-after-free。
+
+## 19. 本轮实验总结（2026-12-04）—— 两处修复尝试已回退
+
+### 19.1 guard_overflow 条件跳转（尝试后回退）
+§17 的 `guard_overflow` 条件跳转修复虽然通过了 iso workload，但发现**溢出 workload
+输出错误**（ovf.php 的 `$r+=m(50)` 累加结果不对）后已回退（提交 2d77df6e）。
+说明 OV_FLAG 的极性/语义比预期复杂，无条件跳转在这个移植里是"错误但能工作"的权宜。
+
+### 19.2 xori 取反修复（尝试后回退）
+`ir_emit_cmp_int` 的 EQ/GE/LE/UGE 用 `xor x,x,x; addi 1`（恒为1）而非 `xori x,x,1`
+看起来是 bug（提交 f3f4fca4），但改为 xori 后同样导致溢出 workload 输出错误，
+已一并回退（提交 2d77df6e）。这个模式也是移植的权宜之计。
+
+### 19.3 箭头函数闭包 use-after-free（未解决）
+最小复现：`af-am.php` = `fn($x)=>$x*2` + 循环 `array_map($f,[1,2,3])`，JIT on 必崩，
+JIT off 正常。所有 JIT 模式（function/1205/tracing）都崩，O=0 通过、O=1 崩（Bus error）。
+- 核心证据：崩溃在 `execute_ex+72` 取 opline handler，`execute_data->opline=0`、
+  `func->op_array.opcodes=0`（闭包 op_array 已 destroy）；O=1 时 Bus error 在
+  `ZEND_INIT_FCALL_OFFSET_SPEC_CONST_HANDLER` 的 `ldptr.d $s2,$t0,0`，$t0 来自 JIT。
+- JIT IR：TRACE 1 `{closure}()` + TRACE 2 side trace，含 `MUL_OV+OVERFLOW+GUARD_NOT`、
+  `RETURN(2)=ZEND_VM_LEAVE`、闭包 refcount 递减。
+- 已排除：guard_overflow、xori、refcount 失衡（gdb watch 显示 2↔3 正确波动）。
+- 另有独立**正确性 bug**：ovf.php（函数定义后立即在循环调用）
+  JIT on 输出 `r=7.17e23 r2=63000000000`，JIT off 正确 `r=7.17e25 r2=5000000000000`；
+  ovf2.php（先定义所有函数再调用）JIT on/off 一致正确 → 跨函数 trace 累积问题。
+
+### 当前状态
+源码树回到已验证的正确版本（保留 d47aa428 return_int 修复），GitHub 已同步（2d77df6e）。
+无插桩、可编译、JIT off 正常。JIT on：10 个 iso workload 全过、br1（$this 双释放）全过、
+tp 正确。剩余已知问题：箭头函数闭包 use-after-free、跨函数 trace 正确性 bug。
