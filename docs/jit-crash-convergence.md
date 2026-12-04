@@ -1786,3 +1786,41 @@ zend_call_function 创建的 internal call 帧)。
 
 **实测待办**：在 JIT leave 的 GUARD 处确认 ref 值和是否跳 halt stub。
 这决定补丁形态 1 的具体落点（是否就是修正 may_be_top_frame 判断或 trace_halt 跳转）。
+
+
+## 32. 核实 leave 是否经过 zend_jit_leave_func（2026-12-04）
+
+目标一句话：这次实际 leave 到底有没有经过 zend_jit_leave_func；
+若经过，guard 是没生成还是生成了没跳。不把 ir_RETURN(2) 直接改成 -1。
+
+四种可能：(a) may_be_top_frame=false 没生成 GUARD；(b) GUARD 生成但运行时没跳；
+(c) GUARD 跳了但 stub 行为不对；(d) 异常 leave 根本没经过 zend_jit_leave_func
+（走解释执行 zend_leave_helper_SPEC）。(d) 尤其重要——已观察到写 EG 的是
+zend_leave_helper_SPEC。
+
+
+### 32.1 核实结论：(d) 成立 —— leave 走解释器，不经 zend_jit_leave_func
+
+GDB 铁证：
+- `zend_leave_helper_SPEC` 的返回地址 `ra=0x120463ea0 = execute_ex+80`（解释器 dispatch 循环）
+- backtrace 全程 C 代码：leave_helper → execute_ex → zend_call_function:1026 → zif_array_map
+- **stack 上没有任何 JIT frame**，leave 不是 JIT 生成代码调用的
+
+8 次 `TRACE 1 exit 1`（CV0($x):int 守卫）说明 closure trace 反复 deopt 到解释器，
+最终 RETURN 由解释器执行 → 走解释器的 zend_leave_helper_SPEC → 恢复 EG=internal 帧。
+
+**直接答案**：这次实际 leave **没有经过 zend_jit_leave_func**，是解释器完成的。
+→ 形态 1（改 zend_jit_leave_func 的 ir_RETURN）**覆盖不到现场**，不能作为第一落点。
+
+**修复方向修正**：
+- 不是修 JIT leave_func 的 GUARD/ir_RETURN(2→-1)
+- 而是修 **解释器 execute_ex(Cn) 在 leave 后的接续**：它完成 leave、EG=internal 帧后，
+  应当 return 到 zend_call_function:1026，而不是继续 +88 从 EG 重载 internal 帧跑 user loop
+- 这更接近形态 2 / 用户说的"zend_call_function 执行边界"
+
+**但注意**：解释器 execute_ex 的 ret 处理是 PHP 标准代码（所有 VM 共用），
+不能简单改通用循环。需要在不改通用 VM 的前提下，让这个特定 callback 场景退出。
+可能的落点：zend_call_function 在调用 zend_execute_ex(Cn) 后，检查/修正 EG 状态；
+或 closure trace deopt 后的 interpreter 重入路径。
+
+**状态**：不修复、不重建、不合并 ovf。源码干净 bit 5/5。
