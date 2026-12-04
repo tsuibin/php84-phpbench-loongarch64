@@ -1473,3 +1473,50 @@ counter helper -1 → execute_ex 把 **internal call 帧** 当当前帧执行 RE
 用 internal 帧调用了它。这是下一轮目标。
 
 **状态**：不修复、不重建、不合并 ovf。
+
+
+## 29. 追 Cn 帧创建与 handler 帧选择（2026-12-04）
+
+§28 修正：closure 已先经过正常 leave；zend_jit_func_trace_counter_handler 是 closure
+入口 opcode 的正式 handler。崩溃路径中该 handler 被调用时传入的执行帧却是 array_map
+internal call 帧。首要问题不再是 -1 传播，而是下一次 callback 重入时，closure 入口
+handler 已被选中，但执行上下文没有正确切换到新建的 closure user 帧。
+
+目标：下一次 callback 时 closure 帧 Cn 有没有创建；若创建了，为何 handler 的 a0 没切到 Cn。
+不碰 -1 映射、不扩大 d47aa428。
+
+
+### 29.1 用户目标答案：Cn 已创建，但 execute_ex 从 EG 重载了 internal 帧
+
+**目标**：下一次 callback 时 closure 帧 Cn 有没有创建；若创建了，为何 handler 的 a0 没切到 Cn。
+
+**答案（GDB 实证）**：
+1. Cn **已正常创建**：崩溃前最后一次 `zend_init_func_execute_data(ex=0x...3120,
+   prev=0x...30b0)`，Cn=0x...3120、prev=internal 帧，正确。
+2. `zend_execute_API.c:1026`(zend_execute_ex 调用点)：`call=0x...3120`(type=2 user)、
+   `EG(current_execute_data)=0x...3120` —— 调用执行器时一切都正确。
+3. 崩溃前在 `execute_ex+88`(从 EG 重载 ex)：重载前 `s0=0x...3120`(Cn)，
+   但 `EG(current_execute_data)=0x...30b0`(internal 帧) —— **EG 已被改成 internal**。
+   执行 `ld.d $s0,$s1,488` 后 s0=internal 帧。
+4. 下一轮 `execute_ex+64: ldptr.d $t0,$s0,0` 取 internal 帧 opline=0 →
+   `+72: ldptr.d $t0,$t0,0` 解引用 NULL → SIGSEGV。
+
+**EG 何时被改成 internal 帧**：`zend_leave_helper_SPEC`(由 §27 的 -1 RETURN 状态码触发)
+执行 `EG(current_execute_data) = EX(prev)` = internal 帧。这是 §27 已定位的路径。
+
+**修正 §28 的误读**：§28 说"func_trace_helper 被调用时 a0=internal 帧"是**错误观察**——
+那是 SIGSEGV 后条件断点命中的寄存器残留。干净观察：func_trace_helper 被调用时
+a0=0x...3020(外层帧)、opline 有效，是正常的;且 direct call 与 callback 都会调用它。
+
+**最终完整链**：
+closure 执行到 RETURN → JIT trace HALT → counter helper 返回 -1 →
+execute_ex 视为 ZEND_VM_RETURN → zend_leave_helper_SPEC 恢复 EG=EX(prev)=internal 帧 →
+但此 execute_ex 仍在循环(重载 EG 到 s0)→ 用 internal 帧(opline=0)继续分派 → 崩溃。
+即：**-1 让当前 execute_ex 做了它不该做的 RETURN/帧恢复，而它其实还在 callback 的执行循环里**。
+
+**修复落点（三选一，待定）**：
+- HALT 传播层：区分 trace 停止与 VM 帧 RETURN，不都编码成 -1
+- counter helper 包装层：callback 嵌套场景下不把 -1 交给内层 execute_ex
+- execute_ex 消费层：RETURN 后如果 EG 变成 internal 帧且当前是 callback，不应继续 user 分派
+
+**状态**：不修复、不重建、不合并 ovf。源码干净 bit 5/5。
