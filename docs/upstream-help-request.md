@@ -197,9 +197,11 @@ or a minimal reproducer on request.
 ## 8. Follow-up (2026-12-04): internal-function callback crash — port-side ruled out
 
 This is a **different, later crash** than the one in sections 5–7 (which concerned
-an exit-stub `$sp+256` access). It is reported here in the same document because
-the investigation concluded that it is an **upstream/shared VM semantics** issue,
-not a LoongArch64 port bug. Full evidence chain: `jit-crash-convergence.md` §14–§42.
+an exit-stub `$sp+256` access). It is documented here as a **work in progress**:
+we have NOT concluded it is an upstream/shared VM semantics issue, and a port-side
+cause (runtime TOP-check mask/branch or `may_be_top_frame`) is still open.
+Do not submit this section upstream until the check in item 3 below is completed.
+Full evidence chain: `jit-crash-convergence.md` §14–§43.
 
 ### Symptom
 
@@ -223,7 +225,7 @@ with tracing JIT; calling the closure directly does not. Crash site:
 
 ### Port-side causes explicitly ruled out (the point of this follow-up)
 
-We followed the exact checklist an upstream reviewer would ask about — **top-frame
+We followed the checklist an upstream reviewer would ask about — **top-frame
 guard / `may_be_top_frame` / halt stub**:
 
 1. **Halt guard absent?** IR dump of the crashing trace shows only three `GUARD`
@@ -238,32 +240,52 @@ guard / `may_be_top_frame` / halt stub**:
      `zend_jit_leave_func` and `zend_jit_leave_frame` are **byte-identical** to upstream
      (8100 / 203 chars); `zend_jit_trace.c` is byte-identical too.
    → **No port-side change to leave/top-frame handling.**
-3. **Guard generated but not taken?** Not applicable — compilation takes the
-   upstream path `may_be_top_frame = trigger!=ON_HOT_TRACE || !current_frame ||
+3. **`may_be_top_frame` matches upstream?** Compilation takes the upstream path
+   `may_be_top_frame = trigger!=ON_HOT_TRACE || !current_frame ||
    !TRACE_FRAME_IS_NESTED(current_frame)`. A closure invoked through
-   `zend_call_function` is recorded as a **nested** frame, so `may_be_top_frame`
-   is **false** and no guard is emitted — exactly as upstream specifies.
-4. **Halt stub wrong?** Not reached; no stub exists on this path. We separately
-   verified the IR → codegen for the trace's own `RETURN` is correct: IR emits
-   `RETURN(..., const 2 = ZEND_VM_LEAVE)` and the backend emits `li.d $a0,2; ret`.
-   The a0=1 observed at the dispatch point is from `func_trace_helper`'s ENTER
-   continuation, a **different code path** (resolved in `jit-crash-convergence.md` §41).
+   `zend_call_function` is recorded as **nested**, so `may_be_top_frame=false`
+   and no guard is emitted — exactly as upstream specifies.
 
-### Why this is upstream/shared semantics
+**NOT yet ruled out — do not claim a shared defect before checking this.**
+Upstream has a **second, runtime check independent of `may_be_top_frame`**
+(`zend_jit_ir.c:11038-11065`):
+```c
+call_info = ir_LOAD_U32(jit_EX(This.u1.type_info));
+ref = ir_AND_U32(call_info, ir_CONST_U32(ZEND_CALL_TOP |
+      ZEND_CALL_HAS_SYMBOL_TABLE | ZEND_CALL_FREE_EXTRA_ARGS |
+      ZEND_CALL_ALLOCATED | ZEND_CALL_HAS_EXTRA_NAMED_PARAMS |
+      ZEND_CALL_FAKE_CLOSURE));
+if (trace && trace->op != ZEND_JIT_TRACE_END) {
+    ir_ref if_slow = ir_IF(ref);          // runtime TOP test, independent of may_be_top_frame
+    ir_IF_TRUE_cold(if_slow);
+        ref = ir_CALL_1(..., zend_jit_leave_func_helper, ...);
+        if (may_be_top_frame) { ir_GUARD(ir_GE(ref,0), jit_stub_trace_halt); }  // fallback only
+}
+```
+`ZEND_CALL_TOP = 1<<17 = 0x20000`. So `may_be_top_frame=false` only removes the
+extra fallback guard; if the frame actually carries TOP at runtime, upstream
+**still takes the slow path** and delegates to the helper. We have **not yet
+confirmed** that this mask and branch behave as upstream in this port. Until
+confirmed, we do **not** claim a shared VM semantics defect.
 
-Upstream's model: when `may_be_top_frame` is false, the compiler assumes the
-frame is nested, so after leave the caller frame in `EG` is a **executable user
-frame** and `execute_ex` may reload it and continue. That assumption holds for
-ordinary user-to-user calls. It breaks for an **internal-function callback**:
-the caller frame is an internal call frame with `opline == NULL`, which is not
-executable as a user opcode frame.
+### Working hypothesis (NOT a confirmed upstream defect)
 
-Because the leave/top-frame code is byte-identical to upstream, this is not a
-LoongArch64 port defect and cannot be fixed by patching the port's guard emission.
-The fix belongs in shared VM/JIT logic: `zend_jit_leave_func` must distinguish
-"nested frame whose caller is an executable user frame" from "nested frame whose
-caller is an internal call frame", or avoid the direct `EG → ex` reload when the
-reloaded frame has no `opline`.
+If — and only if — the runtime `call_info & ZEND_CALL_TOP` check above is verified
+to behave as upstream (mask correct, TOP bit evaluated correctly, slow path taken
+when TOP is set), then the remaining explanation would be shared VM/JIT semantics:
+upstream's leave path reloads `ex` from `EG` even when the reloaded caller frame
+is an internal call frame with `opline == NULL`. That would be worth an upstream
+question.
+
+**At present this is not established.** Partial data from `jit-crash-convergence.md`
+§43: the AND mask is correctly materialized (`lu12i.w 35296` → `0x89e0000`, no
+12-bit truncation); at the JIT dispatch the closure frame's
+`This.u1.type_info = 0x2420000` has TOP set (`& 0x20000 != 0`) — so the slow path
+*should* be taken. However gdb breakpoint symbols for the leave helpers stayed
+pending, so we could **not** confirm whether the slow path actually ran and what
+`zend_jit_leave_func_helper` returned. Until that is confirmed, the leading
+possibilities remain port-side (branch emission or `may_be_top_frame` miscalculation)
+and this document must not be submitted upstream.
 
 ### Reproduction / config knobs
 
@@ -279,5 +301,8 @@ reloaded frame has no `opline`.
 
 No patch applied for this crash; no source changes for it. The port remains
 stable on all 10 benchmark workloads and the previously fixed `$this` case.
-We are asking upstream to confirm the analysis and advise on the correct fix
-location in the shared VM/JIT code.
+**This section is NOT ready to submit upstream.** Open blocking check: confirm
+the runtime `call_info & ZEND_CALL_TOP` mask/branch and whether
+`zend_jit_leave_func_helper` is actually invoked on the crashing path
+(gdb symbol resolution for the shared-library helper is pending). If that check
+shows a port-side defect, this upstream hypothesis is discarded.
