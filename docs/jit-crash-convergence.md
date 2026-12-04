@@ -2201,3 +2201,41 @@ leave 完成时应确保状态码正确反映"帧结束"（-1/退出），而非
 这不是"ENTER+internal 就退出"的症状判断，而是"leave 后状态码必须更新"的语义。
 
 **状态**：不修复、不重建、不新增结构。源码干净 bit 5/5。
+
+
+## 38. EG watchpoint + execute_ex entry/ret 交叉记录（2026-12-04）
+
+§37 缺口：7 次 ENTER 之间无 EG 写入→推断"同一次调用内"，但未用 entry/ret 交叉验证。
+本轮把 4 类事件统一记录：E(entry)、R(ret)、P(+80)、W(EG写)，确定调用边界。
+
+
+### 38.1 交叉记录结果：调用边界与 7 次 ENTER 来源
+
+**128 次 entry、127 次 ret** —— 最后一次 entry 无对应 ret（崩溃）。
+**唯一一次 `E entry → P a0=1`**（正常是 a0=0）就是最后这次。
+
+最后序列：
+```
+正常 callback: W init+252 new=Cn → E entry → P a0=0 EG=Cn → ... → W leave → P a0=-1 → R ret
+最后一次:      W init+252 new=Cn → E entry → P a0=1 EG=Cn ×7 → W leave → P a0=1 EG=internal → 崩
+```
+
+**7 次 ENTER 的来源**（GDB 反汇编 + 条件断点实证）：
+- 第一次 ENTER 时 opline opcode=3、handler=`0x7fffe0001130`（**JIT code**，非 C handler）
+- 即最后一次 execute_ex(Cn) 的第一个 opcode 就是 JIT 编译的 trace
+- JIT trace 内部 `0x...117c li.d a0,1; st.d a0,(jit_trace_num)` 设置 trace 编号
+- JIT trace 内联了 closure leave 逻辑（`0x...11f0` 取 prev 写 EG=`0x1208cbd28`；
+  `0x...1224` 取 func、refcount 操作）
+- JIT trace 通过 `jirl $ra, $t8, 0`（辅助函数）返回
+
+**关键**：7 次 ENTER 都在同一次 execute_ex(Cn) 内，是 JIT trace handler 连续返回 1
+（ZEND_VM_ENTER）——execute_ex 每次从 EG=Cn 重载继续。第 7 次后 JIT trace 内的
+leave 写 EG=internal，但返回状态码仍是 1（ENTER 未更新为 -1）→ +88 用 internal 帧 → 崩。
+
+**这与 §16 家族一致**：JIT trace 作为 opcode handler 返回时，状态码（$a0）未正确反映
+"帧已完成"——§16 修了 return_int 常量，但 JIT trace 内联 leave 后的返回状态码仍是 1。
+
+**落点方向（假设性）**：JIT trace 内联 leave 后的退出路径，状态码必须从 ENTER(1)
+更新为帧结束（RETURN/LEAVE），而非携带 ENTER 残留。不是"ENTER+internal 判断"。
+
+**状态**：不修复、不重建、不新增结构。源码干净 bit 5/5。
