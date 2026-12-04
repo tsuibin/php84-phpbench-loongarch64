@@ -1701,3 +1701,65 @@ execute_ex(外层 user 帧,含 array_map 调用)
 opline=0 或 caller 是 internal 帧,则退出 execute_ex 返回调用者"。
 更根本地:standard VM 假设 LEAVE 后 caller 是 user 帧;internal callback 违反该假设,
 需要在 JIT callback 返回路径补上"回到 zend_call_function 收尾"的分支。
+
+
+### 31.5 三个检查的结论
+
+**检查1（正常 callback 返回值路径）**：
+- `zend_execute_API.c:1026`: `zend_execute_ex(call)` 的返回值**被丢弃**!
+- closure 返回值通过 `fci->retval`(call->return_value)传递,不经 execute_ex 状态码
+- 所以 execute_ex(Cn) 完成后应**直接 return 到 zend_call_function:1026**,不关心状态码
+
+**检查2（LEAVE 是第几次）**：
+- GDB watch EG→internal 帧,捕获到的写入者是 `zend_leave_helper_SPEC(execute_data=0x...3120)`
+- 即 closure 的**正常 leave**已经执行(恢复 EG=EX(prev)=internal 帧)
+- 这不是重复 leave,是唯一一次正常 leave
+
+**检查3（返回值是否交付）**：
+- leave 执行时 closure 返回值已写入 call->return_value(fci->retval)
+- execute_ex(Cn) 的返回值状态码不影响 zend_call_function(它被丢弃)
+
+**综合结论**：closure 正常 leave 完成、返回值已交付、EG 已恢复 internal 帧。
+execute_ex(Cn) 此时应当 return 到 zend_call_function:1026,但它的 dispatch 循环
+**继续走 +88 从 EG 重载 internal 帧** → opline=0 → 崩溃。
+= 情况 2（正常 LEAVE 之后又继续循环）,不是情况 1。
+
+### 31.6 补丁草案（方案 A，两个形态）
+
+**共同前提**:入口帧=Cn、ra=zend_call_function:1026、closure 正常 leave 已完成、
+返回值已交付、EG=EX(prev)=internal 帧。
+
+**形态 1（首选）—— JIT closure RETURN 出口知道 callback 上下文**：
+落点: `zend_jit_leave_func`(zend_jit_ir.c:11240 `ir_RETURN(ir_CONST_I32(2))`)
+或 `zend_jit_trace_return`(:17287)的**调用点**,生成 code 的地方。
+逻辑:
+```
+if (当前 trace 是 closure 且被 zend_call_function 作为 callback 调用) {
+    // closure leave 已完成(EG=prev),返回值在 call->return_value
+    // 生成:直接 return 到 zend_call_function,不再依赖 VM 状态码 2 的通用接续
+    生成 ir_RETURN(ir_CONST_I32(-1))  // ZEND_VM_RETURN → execute_ex+84 函数尾声 return
+    // 而非 ir_RETURN(2) → +88 从 EG 重载继续
+}
+```
+适用:JIT 能在编译期知道"这是 callback 执行的 closure"(如 trace 的 caller 是
+zend_call_function 创建的 internal call 帧)。
+风险:改变状态码从 2→-1,但 zend_call_function 忽略 execute_ex 返回值,安全。
+
+**形态 2（备选）—— JIT 出口无法识别 callback**：
+落点: `zend_call_function`(zend_execute_API.c:1026)执行边界。
+逻辑:
+```
+// 在 zend_execute_ex(call) 之后,确保 current_execute_data 回到预期的 internal 帧
+// 如果 execute_ex(Cn) 错误地把 EG 停在一个 opline=NULL 的帧,在这里修正/返回到 zif_array_map
+```
+比形态 1 更外层,但仍是 zend_call_function 边界,不是通用 execute_ex。
+
+**明确不做**:
+- 不在通用 execute_ex 的 ret==2 分支加 internal 判断(会影响所有 VM 返回)
+- 不写 `if (ret==2 && EG->func->type==ZEND_INTERNAL_FUNCTION) return`
+- 不碰 HALT/-1 映射、不扩大 d47aa428
+
+**待确认**:JIT 编译期是否能可靠识别"closure 被作为 internal-function callback 调用"
+(形态 1 的前提)。若不能,退回形态 2。
+
+**状态**:草案,未改源码。
