@@ -1253,3 +1253,43 @@ internal call 帧上按 user 帧分派崩溃。安全配置（exit_counters=1）
 的 xor/addi 取反，但回退实验表明改它会破坏溢出正确性）。这是 ovf 与闭包两条线
 可能的**真正共同根因**——但用户已指示两线分开修，本轮只记录不合并。
 暂不修复。
+
+## 26. CV0($x):int 守卫现场调查（2026-12-04）
+
+配置对照表明安全路径编译 $main 外层 trace 且无 exit；崩溃路径选择 closure side
+trace，反复命中 CV0($x):int 的 exit 1。优先核对该守卫的实际表示、CV0 栈槽、
+exit id 映射及 side trace 类型来源。运行时值与 trace 类型假设不一致，是闭包线与
+ovf 线的候选共同机制，尚未确认同源。deopt 后某次 zend_call_function 以 array_map
+internal 帧进入 zend_execute_ex，属独立重入分派问题。
+
+**本轮纪律**：不扩大 d47aa428、不改 ir_emit_cmp_int、不合并 ovf、不重建生成器，
+纯 watchpoint + 反汇编。即使让 guard 不误 exit，也不宣布回调崩溃已修。
+
+
+### 26.1 CV0 守卫现场（A/B/C/D 四组事实）
+
+**B. CV0 运行时现场（关键）**：
+- 对 closure 帧 `0x...3120 + 0x58`(CV0 type 字节)设 watch：
+  `zend_call_function:927` 把 0 → **4 (IS_LONG)**（标准 C 代码，正确）
+- 之后到崩溃该字节**恒为 4，从未再变**
+- 对照内存：`0x...3170(+0x50)=2`、`+0x58=4`、`+0x60=4`、`+0x68=4`
+- 结论：**zval 确实是 IS_LONG，类型正确**。排除"运行时值不是 long"。
+
+**C. IR 对照**：
+- exit_counters=1（安全）：closure trace 根本没有 IR dump（编译的是 $main 外层 trace）
+- exit_counters=8（崩溃）：TRACE-1 有 `d_7=LOAD(ex,0x58); d_8=EQ(d_7,c_7=4); GUARD(d_8,c_8)`，
+  TRACE-2 side trace 有 `GUARD_NOT(d_7,c_8)`
+- guard 文本 `CV0($x):int` 与 IR 的 `EQ(type,4)` 一致
+
+**A/D. exit 失败点**：
+- `zend_jit_trace_exit` 断点**未命中**就崩溃 → exit 1 走的是 stub 路径
+  （zend_jit_ir.c:646 注释指出有 "GUARD that trigger exit through a stub code (without deoptimization)"）
+- 因此 IR dump 的 exit map 文本（CV0:int）与真实失败点可能不对应——**用户列的第 4 种可能
+  （exit map 索引偏差）尚未排除**。
+
+**当前判定**：
+zval 类型正确（IS_LONG=4），但 guard 仍反复 exit。偏向：
+- 守卫读错槽位/帧偏移（但 +0x58 手算与 IR 一致，需在 JIT 指令级确认读地址）
+- 或 exit map 对应错（stub 路径无 deopt，`zend_jit_trace_exit` 未命中是线索）
+
+**未做**：不扩大 d47aa428、不改 xor/addi、不合并 ovf、不重建。guard 若修好不等于回调崩溃修好。
