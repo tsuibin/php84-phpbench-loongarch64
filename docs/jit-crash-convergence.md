@@ -2333,3 +2333,31 @@ A80 a0=1  EG=internal s0=Cn     ← 崩溃
 - 或在 leave_func_helper 返回值处理上，确保 top 帧场景拿到 -1
 
 **状态**：不修复、不重建、不提交上游。源码干净 bit 5/5。
+
+
+## 41. 取数清单执行：校验4（a0 矛盾解决）
+
+按用户取数清单，先做校验4（地基）。
+
+**取数（GDB 两阶段动态断点）**：
+1. 在 execute_ex+76 条件断 t0==JIT handler(0x7fffe0001130) → 命中，确认 JIT trace 被 dispatch
+2. delete 断点，在 execute_ex+80 下断，continue → **RET80 a0=1 EG=0x7ffff7213120(Cn)**
+
+**判定**：JIT trace 被 dispatch 后，第一次回到 execute_ex+80 的 a0=**1**，不是 2。
+虽然 JIT trace 机器码里有 `li.d a0,2`（0x7fffe0001278，RETURN 路径），
+但**崩溃轮走的是返回 a0=1 的路径**——即 func_trace_helper 的 ENTER 接续路径，
+不是 trace 本体的 RETURN(2)。
+
+**§38.1 vs §39 矛盾解决**：两者不矛盾，是**不同代码路径**：
+- §39 的 li.d a0,2：trace 本体 RETURN 路径（编译期 IR 正确输出 LEAVE）
+- §38.1 的 a0=1：实际崩溃轮走的 func_trace_helper 接续路径（ENTER）
+- 崩溃轮**没走** trace 本体 RETURN(2) 那条路径
+
+**含义**：机器码 li.d a0,2 存在且正确，但它不是崩溃路径。真正的问题是
+**func_trace_helper 的 ENTER 接续路径**——counter 归零时 func_trace_helper 返回 1，
+execute_ex 从 EG 重载继续；7 次后 leave 写 EG=internal，但接续仍返回 1。
+
+**对校验1的影响**：需查的是 func_trace_helper / ENTER 接续路径上的 halt guard，
+不是 trace 本体 RETURN(2) 前有无 guard。
+
+**状态**：不修复、不重建。源码干净 bit 5/5。
