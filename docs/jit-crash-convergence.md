@@ -1853,3 +1853,26 @@ ra=zend_call_function:1026、本层不再拥有 caller 执行权",在 zend_call_
 执行边界或本层退出条件处理,不在通用 execute_ex 的 ret==2 加 internal 判断。
 
 **状态**: 不修复、不重建、不合并 ovf。源码干净 bit 5/5。
+
+
+### 32.3 核心问题答案总结
+
+**问题**: 最后一次 leave 回到 execute_ex+80 时,这层的入口帧和栈返回地址是什么?
+
+**答案**(GDB 实证):
+- 这层是**同一个 execute_ex(Cn)**: 局部 s0=Cn, 栈返回地址=zend_call_function:1026
+- 结果 A: 从 zend_call_function 进入,多次 deopt(8 次 TRACE1 exit1)都回到本层,
+  leave 由解释器 zend_leave_helper_SPEC 完成(不经 JIT leave_func)
+- leave 后: 局部 s0 仍 Cn, 但 EG=internal 帧
+- 正常路径: a0=-1 → blez → 函数尾声退出(返回 zend_call_function)
+- 异常路径: a0=ex 指针(非0正数) → beqz/blez 都不跳 → +88 reload → s0=internal → opline=0 → 崩
+
+**a0=ex 指针的直接 caller**: GDB 显示 t0=zend_jit_func_trace_helper(但 backtrace 是外层帧,
+t0 可能是寄存器残留,身份有歧义)。无论如何,a0 未写成合法 VM 状态码(0/1/2/-1)
+是落入 +88 reload 的直接原因。
+
+**形态 2 落点**(按用户原则): 绑定"入口帧=Cn、leave 已完成、返回值已交付、
+ra=zend_call_function:1026、本层不再拥有 caller 执行权",在 zend_call_function
+执行边界处理。不在通用 execute_ex ret==2 分支加 internal 判断。
+
+**状态**: 不修复、不重建、不合并 ovf。源码干净 bit 5/5。
