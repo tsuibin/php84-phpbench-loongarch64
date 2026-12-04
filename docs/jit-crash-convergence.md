@@ -1824,3 +1824,32 @@ GDB 铁证：
 或 closure trace deopt 后的 interpreter 重入路径。
 
 **状态**：不修复、不重建、不合并 ovf。源码干净 bit 5/5。
+
+
+### 32.2 最后一次 leave 的执行归属（核心问题答案）
+
+GDB 精确追踪内层 execute_ex(s0=Cn, ra=zend_call_function:1026)的 +80 序列:
+- 正常模式: `a0=0(EG=Cn,CONTINUE)` → `a0=-1(EG=internal,RETURN,本层函数尾声退出)` → 下一轮新 callback
+- 崩溃前(第300次): `a0=-148819792(=0x7ffff72130b0 ex指针), EG=internal, s0=internal`
+
+**关键 +88 reload 追踪**:
+- R201: `a0=1(ZEND_VM_ENTER), EG=Cn` → s0=Cn(正常,下一轮 callback 重入)
+- R202(崩前): `a0=ex指针, EG=internal` → s0=internal → 下一轮 +64 取 opline=0 → 崩溃
+
+**核心答案**: 最后一次 leave 回到 execute_ex+80 时,**本层局部 s0 仍是 Cn**,但 EG 已变
+internal。正常路径 a0=-1 → 函数尾声退出;异常路径 a0=ex 指针(非0正数)→
+`beqz`/`blez` 都不跳 → 落到 +88 reload → 从 EG 重载 internal 帧 → 崩溃。
+
+**所以是结果 A**: 始终是同一个 execute_ex(Cn),从 zend_call_function 进入,
+多次 deopt 但都回到本层;最后 leave 后 EG=internal,本层局部帧仍是 Cn,
+却因 a0 非合法状态码而落入 +88 reload。
+
+**a0=ex 指针的来源**: 崩溃前最后一次 handler 调用后 a0 未被写成合法状态码
+(残留 +68 `move a0,s0` 的 ex 指针)。需要确认是哪个 handler(可能是 JIT trace
+作为 handler 不写 a0,或 §16 的 int_ret_reg=R0 问题)。
+
+**形态 2 落点**(按用户原则): 绑定"入口帧=Cn、leave 已完成、返回值已交付、
+ra=zend_call_function:1026、本层不再拥有 caller 执行权",在 zend_call_function
+执行边界或本层退出条件处理,不在通用 execute_ex 的 ret==2 加 internal 判断。
+
+**状态**: 不修复、不重建、不合并 ovf。源码干净 bit 5/5。
