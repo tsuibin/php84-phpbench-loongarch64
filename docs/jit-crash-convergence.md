@@ -967,3 +967,40 @@ execute_ex 内部执行时，把保存 execute_data 的 s0 寄存器切换到了
 对内层 execute_ex 用 stepi/硬件断点跟踪 s0 从 0x...3120 → 0x...30b0 的时刻，
 反汇编其前文，确认是哪条 JIT 生成指令(可能对应 func_ref 计算或延迟帧切换)。
 暂不采用无条件 flush。
+
+
+### 22.7 决定性突破：JIT 生成代码写坏 EG(current_execute_data)
+
+确认 EG 偏移 488 = `current_execute_data`(gdb ptype /o)。崩溃时
+`EG(current_execute_data) = 0x...30b0`，而 execute_ex+88 的
+`ld.d $s0, $s1, 488` 正是从这儿重载 ex 到 s0 —— 这就是 ex 被切换的机制。
+
+对 `EG(current_execute_data)`(地址 `0x1208cbd38`)设条件 watchpoint，
+抓到写入者是 **JIT 生成代码** `0x7fffe0001180`(JIT buffer，`0x7fffe0...`)：
+```
+0x7fffe000116c: move   $s0, $a0           // s0 = 新 execute_data
+0x7fffe0001170: lu12i.w $a1, 133323       // 构造 EG 地址
+0x7fffe0001174: ori    $a1, $a1, 0xd38
+0x7fffe0001178: lu32i.d $a1, 1            // a1 = 0x1208cbd38 = EG+488
+0x7fffe000117c: li.d   $a0, 1             // a0 = 1
+0x7fffe0001180: st.d   $a0, $a1, 0        // EG(current_execute_data) = 1 (!!)
+0x7fffe0001184: ld.bu  $a0, $s0, 88       // 读 type_info
+0x7fffe000118c: li.d   $t8, 4
+0x7fffe0001190: slt    $s6, $a0, $t8      // type < 4 守卫
+```
+这段是闭包 trace 的帧切换/prologue 逻辑。它把 `EG(current_execute_data)`
+设成一个错误值(指令里是常量 1；最终观测到 0x...30b0，说明此处地址/值计算在
+LP64D 下有问题——`lu32i.d $a1,1` 后 `ori`/`st.d` 的组合可能把寄存器高位算错)。
+
+**根因方向(已锁定到具体指令)**：JIT 生成代码在闭包回调的帧切换处写
+`EG(current_execute_data)` 时，用 `lu12i.w + ori + lu32i.d` 构造地址/立即数，
+这套 64 位立即数构造在 LP64D 下疑似有误(写成了 1 或错误小值)，导致
+`EG(current_execute_data)` 被破坏 → execute_ex+88 重载出坏帧 0x...30b0 →
+解引用 NULL opline 崩溃。
+
+这与 §14 的 `ir_emit_load_imm_int` 使用 `lu12i.w/lu32i.d/lu52i.d` 是同一套
+立即数构造逻辑，值得重点审计 `lu32i.d` 的位域语义(应放 bits[51:32])。
+
+**下一步**：dump 该 JIT trace 对应 IR，确认 `st.d $a0,$a1,0`(写 EG+488=1)
+对应哪条 IR_STORE；核对 `ir_emit_load_imm_int` 对 0x1208cbd38 这类地址的
+`lu12i.w+ori+lu32i.d` 生成是否正确。
