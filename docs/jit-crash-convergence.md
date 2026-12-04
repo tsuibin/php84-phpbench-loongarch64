@@ -1347,3 +1347,52 @@ callback 调用链状态，与 §25 的 `zend_execute_ex(internal frame)` 观察
 
 **下一步**：定位 ec≥4 路径下，deopt 重入时 callback 帧的 func/opline 与
 zend_call_function 的 call 选择为何出错（pure GDB）。暂不修复。
+
+
+## 27. 崩溃前最后一次 zend_call_function 的 call 来源（2026-12-04）
+
+§26 修正：guard 机器码为 zval type 判断，type<4 对 IS_LONG 正确放行；CV0 类型
+全程为 4。8 次 exit 是独立 side trace 的预热退出，不是类型守卫失败。
+jit_max_exit_counters 改变的是执行形态：小值将 closure 内联进 $main trace，
+大值使用独立 side trace 并经 exit 回 VM 重入。当前问题收敛为：side trace 重入后，
+某次 callback 调用把 array_map internal 帧作为 call 传入执行器。
+
+下一步目标：抓到最后一次 zend_call_function 里 call=0x...30b0 的来源变量/分支，
+以及上一次 closure 是否完整 leave。区分三种可能：新帧没建 / 建了没用 / deopt 重复重入。
+
+
+### 27.1 关键发现：内层 execute_ex 收到 -1 (ZEND_VM_RETURN) 状态码
+
+GDB 条件断点 `execute_ex+80 if s0==0x...3120`（闭包帧）抓到状态码序列：
+- 第一次：`a0=0` (ZEND_VM_CONTINUE，正常)
+- 第二次：`a0=0xffffffffffffffff = -1` (ZEND_VM_RETURN!)
+
+**-1 的来源已定位**：`zend_jit_vm_helpers.c:358 zend_jit_trace_counter_helper`：
+```c
+*(counter) -= cost;
+if (counter <= 0) {
+    counter = INIT;
+    if (zend_jit_trace_hot_root(execute_data, opline) < 0) {
+#ifndef HAVE_GCC_GLOBAL_REGS
+        return -1;        // ← ZEND_VM_RETURN
+#endif
+    }
+}
+```
+本构建 `HAVE_GCC_GLOBAL_REGS` 未定义，走 `return -1` 分支。
+`zend_jit_func_trace_helper` / `loop_trace_helper` / `ret_trace_helper`
+都是 tail-call 到这个 helper。
+
+**连锁机制**：handler 返回 -1 → `execute_ex+84 blez $a0` 进入 RETURN 路径 →
+`EG(current_execute_data) = EX(prev)` = array_map internal 帧 0x...30b0 →
+控制权回到 zend_call_function/zif_array_map，但此时 current 已是 internal 帧 →
+后续 callback 调用以它当 call 进 zend_execute_ex → opline=0 崩溃。
+
+**待确认**：`zend_jit_trace_hot_root` 何时返回 <0。jit_debug=221184 显示
+TRACE 1/2 都 "compiled"（编译成功），所以 -1 不是编译失败直接导致；
+可能是 `ZEND_JIT_TRACE_STOP_REPEAT` 递归路径或第 371 行的其他分支。
+还需确认 -1 是否只在崩溃前出现、以及是否每次 trace 计数归零都触发。
+
+**当前状态**：不修复、不重建。这条线把 §16 的 VM 状态码家族又推进了一步：
+不只是 return_int 写值，trace helper 的 `return -1` 也会把脚本级 RETURN
+语义错误地传给 callback 的 execute_ex。
