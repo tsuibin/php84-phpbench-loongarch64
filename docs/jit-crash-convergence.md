@@ -1612,3 +1612,92 @@ handler 状态码传递/循环接续逻辑在这个 callback 场景下让循环�
 这与 §16 的 VM 状态码家族一致，但具体在 **CALL 模式 execute_ex 的 ret 处理与循环接续**。
 
 **状态**：不修复、不重建、不合并 ovf。报告 §30 记录全部修正链。
+
+
+## 31. 最小修复设计（2026-12-04，只出方案不改源码）
+
+§30 定稿：根因不再涉及状态码。closure 正常进入执行器并完成 leave 后，执行 closure 的
+execute_ex 未正确结束，而是从 EG 重载到 internal caller 帧，随后在 user opcode loop
+中读取 opline=0。修复方向取决于该 execute_ex 的入口帧是 closure 本身，还是外层 user
+执行循环。本轮先确认入口帧身份，再输出控制流图与方案 A/B 落点。
+
+
+### 31.1 入口帧身份确认（决定方案 A）
+
+GDB 在 `execute_ex` 入口(0x120463e50)记录：
+- E1: `ex=0x...3020, ra=0x12048fa4c` — 外层 user 帧(zend_execute)
+- E2/E3/E4: `ex=0x...3120(Cn), ra=0x12040cfc0` = zend_call_function:1026
+
+崩溃的 execute_ex **入口帧是 Cn(closure 帧)**,返回地址是 zend_call_function:1026。
+→ **方案 A 成立**:本层就是执行 closure 的 execute_ex,完成 leave 后应返回
+zend_call_function,而不是继续循环。
+
+### 31.2 反汇编确认的 ret 处理机制（根因机制）
+
+CALL 模式 execute_ex dispatch 循环:
+```
++80: beqz  $a0, +64        # a0==0 (CONTINUE) → 继续循环
++84: blez  $a0, +144       # a0<0  (RETURN)   → 函数尾声 return
++88: ld.d  $s0, $s1, 488   # a0>0  (ENTER=1/LEAVE=2) → 从 EG 重载 ex,继续循环
++108: beqz $t0, +64        # 中断检查
++120: b +64                # 回循环头
+```
+标准 VM 语义:ZEND_VM_LEAVE()=return 2;execute_ex 收到 2 → +88 从 EG 重载 caller 帧
+→ 继续执行 caller 的 opcode。**这本身是正确的**——leave helper 已把 EG 设成 caller。
+
+**真正差异**:closure 的 caller 是 **zend_call_function 创建的 internal call 帧**
+(array_map,opline=0),不是可执行的 user 帧。标准 VM 的 LEAVE 接续假设 caller 是
+user 帧(有 opline);这里 caller 是 internal 帧(opline=0)→ 重载后 +64 取 opline=0 → 崩溃。
+
+**为什么 direct call 不崩**:direct call 的 closure caller 是普通 user 帧(有 opline),
+LEAVE 后重载 user 帧继续执行下一条 opcode,正常。只有 internal-function callback
+这条路径,caller 是 internal 帧,才暴露缺陷。
+
+→ 这解释了用户 §29 的观察:"正常 callback 返回时 EG 短暂恢复 internal 帧是正常的,
+问题不是 internal 帧出现,而是本层该退出却继续 user loop"。
+
+### 31.3 预期控制流图（正常 callback）
+
+```
+execute_ex(外层 user 帧,含 array_map 调用)
+  → ZEND_DO_ICALL(array_map)
+    → zif_array_map
+      → 迭代1: zend_call_function(callback)
+        → zend_vm_stack_push_call_frame(Cn, prev=internal帧)
+        → zend_init_func_execute_data(Cn): EG=Cn
+        → zend_execute_ex(call=Cn)
+          → execute_ex(Cn) [入口帧=Cn, ra=zend_call_function:1026]
+            → closure JIT trace 执行
+            → RETURN → JIT trace 停止
+            → handler 返回状态码 (LEAVE=2)
+            → execute_ex +88 从 EG 重载 ex
+              [正常: EG 应已是 user caller 帧 → 继续 user opcode]
+              [本例: EG 是 internal call 帧(opline=0) → 崩溃]
+          → execute_ex(Cn) 应返回
+        → zend_call_function 收尾
+      → zif_array_map 推进迭代
+      → 迭代2: ...
+```
+
+### 31.4 方案 A/B 落点
+
+**方案 A（本层帧已完成则退出）—— 入口帧=Cn 已确认成立**:
+- 落点:`zend_jit_leave_func` / `zend_jit_trace_return` 生成 code 处,
+  或 execute_ex dispatch 的 ret==2 处理
+- 条件:本层入口帧是 closure Cn 且已执行 RETURN/leave 且 EG 已切到 Cn->prev
+- 动作:让 execute_ex 返回到 zend_call_function(而非走到 +88 reload 后继续 user loop)
+- 关键:不能只在 internal frame 判断,要绑定"本层已完成自己的帧"
+- 风险:需确认 execute_ex(Cn) 的返回值被 zend_call_function 正确消费
+
+**方案 B（callback 嵌套边界）**:
+- 落点:JIT trace helper 返回后如何回到 VM 执行入口
+- 条件:确认 closure 通过嵌套 execute_ex(Cn) 执行
+- 动作:保证 execute_ex(Cn) 完成后明确返回 zend_call_function,不落入外层公共循环
+- 风险:改动面大,涉及 JIT helper/解释器循环/zend_call_function 边界
+
+**方案 C（防御断言）**:仅作调试断言,不作为修复。
+
+**推荐**:方案 A,但落点应在"execute_ex 处理 LEAVE 状态码后,若重载的 EG 帧
+opline=0 或 caller 是 internal 帧,则退出 execute_ex 返回调用者"。
+更根本地:standard VM 假设 LEAVE 后 caller 是 user 帧;internal callback 违反该假设,
+需要在 JIT callback 返回路径补上"回到 zend_call_function 收尾"的分支。
