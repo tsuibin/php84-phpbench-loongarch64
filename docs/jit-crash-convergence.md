@@ -1426,3 +1426,50 @@ ec≥4 时 closure 独立 trace + func trace helper 计数归零 → 触发链�
 下一步（若继续）：确认 `zend_jit_trace_counter_helper` 的 `return -1` 在
 "从 internal function callback 进入的 closure trace" 场景是否应被特殊处理，
 而不是让 -1 泄漏到 callback 的 execute_ex。这是最小修复候选的落点，但需用户决定。
+
+
+## 28. 候选落点确认：返回次数与 helper 身份（2026-12-04）
+
+当前证据表明 closure 独立 trace 在 RETURN 处停止后，trace HALT 经 hot-root/counter
+helper 传播为 -1，并被内层 execute_ex 解释为当前帧返回。该返回可能与 closure 的
+正常 leave 形成重复或层级错位，使 array_map internal 帧提前成为 current；后续
+callback 调用将其误选为 call。
+
+本轮目标（不写修复）：
+1. -1 到达 execute_ex 时，closure 是否已经正常 leave 过一次（情况 A 唯一返回 / 情况 B 重复返回）
+2. zend_jit_func_trace_helper 是不是 closure 的正式 VM handler，还是 trace 统计辅助函数
+   被错误地当成了 handler 返回到 callback 的 execute_ex
+
+
+### 28.1 候选落点确认（最终）
+
+**两个目标问题的答案**：
+
+Q1: -1 到达 execute_ex 时 closure 是否已返回过一次？
+A: 事件序列显示 `zend_leave_helper_SPEC(closure帧)` 先发生，然后 -1 才到 execute_ex。
+   -1 出现时 closure 帧 opline=0x7fffd88d8ca0、opcode=62（RETURN 附近），
+   op_array.opcodes 起点 0x7fffd88d8c60、last=3 → opline 在最后一条。
+   即 closure 执行到 RETURN 后触发 trace HALT。
+
+Q2: zend_jit_func_trace_helper 是不是 closure 的正式 VM handler？
+A: **是**。zend_jit.c:8945-8955 把 `zend_jit_func_trace_counter_handler`
+   (= func_trace_helper) 安装到 closure 函数**入口 opcode** 的 handler 字段，
+   trace_flags=ZEND_JIT_TRACE_START_ENTER。它是 opcode handler 链的一环，不是单纯统计函数。
+
+**决定性对照（direct call vs array_map callback）**：
+- direct call（安全）：func_trace_helper **根本没被调用**（尽管同样编译了 TRACE1+TRACE2 side trace）
+- array_map callback（崩溃）：func_trace_helper 被调用，且传入 `$a0 = 0x7ffff72130b0`
+  —— **array_map internal call 帧，不是 closure 帧**！
+
+**最终根因**：func_trace_helper 作为"函数入口 handler"被错误地用 **array_map internal call 帧**
+调用（a0=internal 帧）。它内部 `EX(func)` 取到 array_map 的 zend_function，
+`zend_jit_trace_execute` 追踪 array_map 代码遇到 RETURN → HALT → hot_root -1 →
+counter helper -1 → execute_ex 把 **internal call 帧** 当当前帧执行 RETURN 语义
+（EG(current_execute_data)=EX(prev)）→ 后续 callback 调用以 internal 帧为 call → opline=0 崩溃。
+
+**修复落点判断**：不是"HALT→VM 返回码映射"，也不是"counter helper 返回层级"，
+而是 **func_trace_helper 被调用时传入了错误的帧（internal call 帧而非 user closure 帧）**。
+需确认是谁把 func_trace_helper 装到 internal call 帧的入口 opcode，或为何 callback 重入时
+用 internal 帧调用了它。这是下一轮目标。
+
+**状态**：不修复、不重建、不合并 ovf。
