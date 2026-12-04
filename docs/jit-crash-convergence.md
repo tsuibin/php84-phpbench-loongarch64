@@ -2361,3 +2361,47 @@ execute_ex 从 EG 重载继续；7 次后 leave 写 EG=internal，但接续仍�
 不是 trace 本体 RETURN(2) 前有无 guard。
 
 **状态**：不修复、不重建。源码干净 bit 5/5。
+
+
+## 42. 取数清单全部校验完成 + 最终判定（2026-12-04）
+
+按用户取数清单顺序：校验4 → 校验1 → 顺手diff → 校验2/3。
+
+**校验4（a0 矛盾）**：JIT trace dispatch 后 +80 读到 a0=1(ENTER)。
+§39 的 li.d a0,2 是 trace 本体 RETURN 路径，崩溃轮没走；走的是 func_trace_helper
+ENTER 接续。两者不矛盾，是不同路径。
+
+**校验1（halt guard）**：
+- IR 侧：TRACE-1 的 3 个 GUARD 目标都是普通 VM exit(c_8/c_11/c_19)，无 halt stub 目标
+- 机器码侧：JIT trace 内联 leave 路径(0x...11d8-1280)无任何 `li.d a0,-1` stub、
+  无条件分支跳它；只有 li.d a0,2
+- → **无 halt guard**
+
+**顺手 diff（与上游 php-src 8.4.28）**：
+- zend_jit_ir.c：6 个 hunk，全是 LoongArch 平台适配（寄存器/栈帧），
+  **zend_jit_leave_func / zend_jit_leave_frame 与上游逐行完全一致**（8100/203 字符）
+- zend_jit_trace.c：与上游完全一致
+- → **leave 段零移植改动**
+
+**校验2/3（编译期判定）**：
+- may_be_top_frame = trigger!=HOT_TRACE || !current_frame || !TRACE_FRAME_IS_NESTED(current_frame)
+- closure 被 zend_call_function 调用 → current_frame nested → **may_be_top_frame=false**
+- → 不生成 halt guard（与上游逻辑一致）
+- guard 之后：`jit_STORE_FP(ir_LOAD_A(EG(current_execute_data)))` —— 无 guard 时直接从 EG 重载 FP
+
+**最终判定（对应用户判读表）**：
+用户表四行：无 guard(本地修) / 有guard没跳(本地修) / 有guard跳了但返2(本地修) /
+有guard跳了返-1仍崩(提交上游)。
+
+当前情况：**无 guard，但源码与上游逐行一致**——上游在 may_be_top_frame=false 时
+也不生成 guard、也直接从 EG 重载。这不是"移植漏发射"，是**上游的 nested/top 判定模型
+没覆盖 internal-function callback 场景**：编译期判 nested（closure 被 user 调用），
+但运行时 caller 是 internal 帧(opline=0)，从 EG 重载后按 user 帧分派 → 崩溃。
+
+**结论**：落在"共享语义问题"——但**不是表中第四行（有guard跳了返-1仍崩）的形状**，
+而是"上游模型根本没为该场景生成 guard 且直接重载"。源码逐行一致是最硬证据：
+移植侧没有改动这段逻辑。可提交 upstream-help-request.md，需明确说明：
+"已排除移植侧守卫缺失/错判/stub 错——leave 段与上游逐行一致；问题是上游
+may_be_top_frame=false 时直接从 EG 重载，而 internal callback 的 caller 无 opline"。
+
+**状态**：不修复、不重建、不提交（等用户确认）。源码干净 bit 5/5。
