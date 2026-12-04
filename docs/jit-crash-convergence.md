@@ -1763,3 +1763,26 @@ zend_call_function 创建的 internal call 帧)。
 (形态 1 的前提)。若不能,退回形态 2。
 
 **状态**:草案,未改源码。
+
+
+### 31.7 补丁草案补充：leave_func 的 halt stub 机制（新线索，待核实）
+
+追 leave_func 源码发现关键机制：
+- `zend_jit_leave_func`(:11060) 调用 `zend_jit_leave_func_helper` 拿返回值 ref
+- `may_be_top_frame` 时生成 `ir_GUARD(ir_GE(ref,0), jit_stub_trace_halt)`
+- `zend_jit_trace_halt_stub`(:2496) 在 GCC_GLOBAL_REGS=0 时生成 `ir_RETURN(-1)`
+  → execute_ex+84 blez → 函数尾声 return → **正确退出 execute_ex(Cn)**
+- `zend_jit_leave_nested_func_helper` 返回 2，`leave_top_func_helper` 返回 -1
+
+即：设计上 leave 后通过 halt_stub 让 execute_ex 退出（返回调用者）。
+若这条路径正常，callback 内层 execute_ex(Cn) 应退出到 zend_call_function。
+
+**观察到的异常**：崩溃时 execute_ex(Cn) 没有退出，继续 +88 从 EG 重载 internal 帧。
+可能原因（待核实）：
+1. `may_be_top_frame` 为 false（closure 被判定为 nested），未生成 trace_halt GUARD，
+   直接走 ir_RETURN(2) → execute_ex +88 reload → 继续循环
+2. int_ret_reg=R0 占位符让 `ir_CALL_1` 返回值读成 0，`ir_GE(0,0)`=true 仍跳 halt stub
+   —— 但这样会退出，与观察矛盾，需实测 ref 值
+
+**实测待办**：在 JIT leave 的 GUARD 处确认 ref 值和是否跳 halt stub。
+这决定补丁形态 1 的具体落点（是否就是修正 may_be_top_frame 判断或 trace_halt 跳转）。
