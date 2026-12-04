@@ -1004,3 +1004,52 @@ LP64D 下有问题——`lu32i.d $a1,1` 后 `ori`/`st.d` 的组合可能把寄�
 **下一步**：dump 该 JIT trace 对应 IR，确认 `st.d $a0,$a1,0`(写 EG+488=1)
 对应哪条 IR_STORE；核对 `ir_emit_load_imm_int` 对 0x1208cbd38 这类地址的
 `lu12i.w+ori+lu32i.d` 生成是否正确。
+
+
+## 23. 最终根因链：ZEND_DO_ICALL 写坏 EG(current_execute_data)（2026-12-04）
+
+纠正 §22.7：0x1208cbd38 是 EG+504=`jit_trace_num`，不是 current_execute_data。
+`current_execute_data` 在 EG+488 = **0x1208cbd28**。
+
+### 23.1 完整因果链（全部 gdb watchpoint + 反汇编实证）
+
+从 `starti` 对 `EG(current_execute_data)`(0x1208cbd28) 设条件 watch，抓到第一次
+写成 0x...30b0 的指令：
+```
+pc = 0x120487f38 <ZEND_DO_ICALL_SPEC_RETVAL_USED_HANDLER+88>
+  0x120487f28: st.d $s4, $s3, 48        // EX(prev) = $s4
+  0x120487f30: add.d $a1, $s4, $a1
+  0x120487f34: st.d $s3, $s5, 488       // EG(current_execute_data) = $s3 (=0x...30b0)
+  0x120487f38: move $a0, $s3            // ← watch 命中点
+```
+即执行 `ZEND_DO_ICALL`（调用 array_map）时，`EG(current_execute_data)` 被设成
+`$s3 = 0x...30b0`（外层 execute_ex 帧 +0x90 的一个未初始化栈槽）。
+
+随后连锁：
+1. `zend_init_func_execute_data+40: st.d $t1, $a0, 48` 写闭包帧 prev，
+   `$t1 = EG(current_execute_data) = 0x...30b0`（坏值写进 prev）。
+2. 闭包返回 `zend_leave_helper_SPEC+1652: st.d $t2, $t1, 488`
+   把 `EG(current_execute_data) = EX(prev) = 0x...30b0`。
+3. `execute_ex+88: ld.d $s0, $s1, 488` 从 EG 重载 ex → s0 = 0x...30b0。
+4. `execute_ex+64: ldptr.d $t0,$s0,0` 取 opline = 0；
+   `execute_ex+72: ldptr.d $t0,$t0,0` 解引用 NULL → SIGSEGV。
+
+### 23.2 关键定位
+
+`$s3 = 0x...30b0` 来自 `ZEND_DO_ICALL` handler 内部计算。0x...30b0 是
+`外层 execute_ex 帧(0x...3020) + 0x90`，即 array_map 调用帧内部某个槽位，
+**从未被 push_call_frame 分配**（vm_stack_top 始终在 0x...3120/0x...3190）。
+
+这与 §16 的 `$this` 双释放、§14 的 FP=$tp 一样，是**栈帧/寄存器计算错误**，
+不是对象生命周期问题。具体是 `ZEND_DO_ICALL` 这条路径计算 `current_execute_data`
+时用了错误的帧指针偏移。
+
+### 23.3 当前结论
+
+闭包 array_map 崩溃的完整链已100%用 gdb 证据钉死：
+`ZEND_DO_ICALL` 写坏 EG(current_execute_data) → prev 污染 → leave 传播 →
+execute_ex 重载坏帧 → 解引用 NULL opline。
+
+**暂不做修复**（用户指示：先钉死再修）。候选修复方向待定，需确认
+`ZEND_DO_ICALL` handler 里 `$s3` 的错误来源：是 JIT 生成的 handler 代码，
+还是标准 VM handler 在本移植的 ABI/寄存器下算错了 execute_data 偏移。
