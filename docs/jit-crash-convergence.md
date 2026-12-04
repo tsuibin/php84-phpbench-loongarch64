@@ -2158,3 +2158,46 @@ ENTER 产生者仍未钉死 —— 多次尝试都因"崩溃后寄存器求值"�
 读到的寄存器是崩溃残留，不能作为路径证据。必须用崩溃前无条件断点 + 逐次计数。
 
 **状态**：假设性收敛，未修复、未重建、未新增结构。源码干净 bit 5/5。
+
+
+## 37. 全程 EG watchpoint 时序记录（2026-12-04）
+
+按"继续收敛"要求，用全程 watchpoint（写入时求值，非崩溃后）记录 EG(current_execute_data)
+的所有写入，配合 +80 事件，建立时序。目标是找 H260 前 EG 的最后写入者及顺序。
+
+
+### 37.1 全程 EG watchpoint 时序真相（不依赖崩溃后寄存器）
+
+用无条件 watchpoint（写入时求值）记录 EG(current_execute_data) 所有写入 + +80 事件，
+440+613 条日志，最后序列：
+```
+P a0=-1 EG=internal          ← zend_leave_helper_SPEC 返回，execute_ex(Cn) 正常退出
+W 0x120489e7c new=Cn         ← zend_init_func_execute_data+252 写 EG=Cn（新 callback init）
+P a0=1 EG=Cn ×7              ← 7 次 ENTER，之间无任何 EG 写入
+W 0x12048e604 new=internal   ← zend_leave_helper_SPEC+1652 写 EG=internal
+P a0=1 EG=internal           ← ★ 异常：ENTER 但 EG=internal → +88 reload → opline=0 → 崩
+```
+
+**EG 的 4 个写入者**（全程 watch 识别）：
+- `0x120489e7c` = zend_init_func_execute_data+252 → EG=Cn（新 callback init）
+- `0x12048e604` = zend_leave_helper_SPEC+1652 → EG=EX(prev)=internal（leave）
+- `0x120487f38` = ZEND_DO_ICALL+88 → EG=call=internal（DO_ICALL setup）
+- `0x120487f60` = ZEND_DO_ICALL+128 → EG=0x...3020（DO_ICALL 另一路径）
+
+**关键新发现**：7 次 `a0=1 EG=Cn` 之间**没有任何 EG 写入**——说明它们都在
+**同一次 execute_ex(Cn) 调用内**，是连续的 handler 返回 ENTER（每次ENTER让execute_ex
+从 EG=Cn 重载继续）。这不是"7 次新 callback"，而是一次执行里的 7 次 ENTER 接续。
+
+**异常本质（最终）**：在一次 execute_ex(Cn) 内，经过 7 次 ENTER 接续后，
+leave 写 EG=internal，但下一次 +80 收到的 a0 仍是 1（ENTER，来自上一次接续的残留/未更新），
+execute_ex 用 ENTER 语义从 EG=internal 重载 → opline=0 → 崩。
+正常路径中 leave 后 a0=-1（RETURN）会退出；这里 a0 没被更新为 -1。
+
+**这与 §33.3 一致**：leave 正常返回 -1；但异常的这一次，leave 后的 +80 拿到的是
+残留的 ENTER(1) 而非 leave 的 -1。**a0=1 是"上一段接续的残留"，不是新 handler 返回。**
+
+**落点方向**（假设性，未实现）：callback 执行层在一次 execute_ex(Cn) 内多次 ENTER 接续后，
+leave 完成时应确保状态码正确反映"帧结束"（-1/退出），而非残留 ENTER(1)。
+这不是"ENTER+internal 就退出"的症状判断，而是"leave 后状态码必须更新"的语义。
+
+**状态**：不修复、不重建、不新增结构。源码干净 bit 5/5。
