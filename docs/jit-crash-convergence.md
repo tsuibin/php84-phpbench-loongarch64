@@ -2405,3 +2405,49 @@ ENTER 接续。两者不矛盾，是不同路径。
 may_be_top_frame=false 时直接从 EG 重载，而 internal callback 的 caller 无 opline"。
 
 **状态**：不修复、不重建、不提交（等用户确认）。源码干净 bit 5/5。
+
+
+## 43. 校验5：运行时 TOP 检查（用户指出 §8 缺口后）
+
+用户指出 §8 第3项缺口：上游除了 may_be_top_frame，还有独立于它的运行时
+`call_info & ZEND_CALL_TOP` 检查（zend_jit_ir.c:11038-11065）。
+"may_be_top_frame=false 只是省兜底"——必须确认运行时 TOP 检查是否按上游执行。
+
+**校验5 step1（掩码反汇编）**：
+JIT trace 0x7fffe0001204-1210:
+```
+ld.d    $a0, $s0, 40         ; 读 EX(This.u1.type_info)
+lu12i.w $a1, 35296           ; 0x89e0
+and     $a0, $a0, $a1        ; 掩码 = 0x89e0000
+beqz    $a0, 0x1224          ; ref==0 → 快路径
+```
+期望掩码 = ZEND_CALL_TOP(bit17)|ALLOCATED(18)|FREE_EXTRA_ARGS(19)|
+HAS_SYMBOL_TABLE(20)|FAKE_CLOSURE(23)|HAS_EXTRA_NAMED_PARAMS(27) = **0x89e0000**。
+`lu12i.w 35296 = 0x89e0 → 0x89e0000`，**掩码正确，无 12 位截断**。
+
+**校验5 step2（运行时 TOP 位）**：
+JIT dispatch 时 closure 帧 `type_info = 0x2420000`，
+`type_info & 0x20000 = 0x20000` → **TOP 位为真**。
+`type_info & 0x89e0000 = 0x20000 ≠ 0`。
+
+**校验5 step3（分支去向）**：
+- `beqz $a0, 0x1224`：ref≠0 不跳，落到 0x1214 慢路径
+- 慢路径 stub 0x7fffe00002b0：epilogue 后 `bne $s6` 分流到
+  `zend_jit_leave_nested_func_helper`（0x...d730）或 `zend_jit_leave_top_func_helper`（0x...da40）
+- 两个 helper 的 gdb 断点是 pending（共享库符号解析问题），**未能确认运行时是否真的调用**
+
+**当前判读（诚实）**：
+- 掩码正确（排除"12 位截断"分支）
+- 运行时 TOP 位真（按上游逻辑应走慢路径）
+- 慢路径代码存在且目标 helper 正确
+- 但崩溃仍发生（a0=1 + EG=internal）
+
+落入用户判读表的哪一格**尚未完全确定**：
+- 若 helper 实际走了慢路径且返回 -1 但没 halt → may_be_top_frame 判错（查 TRACE_FRAME_IS_NESTED）
+- 若 helper 没走慢路径 → 比较/分支发射错（本地）
+- 由于 gdb pending 断点未解析，**无法确认 helper 是否执行**，这是本轮取数的缺口
+
+**对 §8 的修正（立即执行）**：第3项从"已排除移植侧"降级为"待验证运行时 TOP 检查"，
+不再主张共享缺陷。upstream-help-request.md §8 需按用户给的表述改写。
+
+**状态**：不修复、不重建、不提交 issue。源码干净 bit 5/5。
