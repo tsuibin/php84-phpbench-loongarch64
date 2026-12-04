@@ -190,3 +190,94 @@ not in the state the stub assumes (it expects a 272-byte frame already allocated
 
 We are happy to provide the full dump/core artifacts, the patched backend source,
 or a minimal reproducer on request.
+
+
+---
+
+## 8. Follow-up (2026-12-04): internal-function callback crash — port-side ruled out
+
+This is a **different, later crash** than the one in sections 5–7 (which concerned
+an exit-stub `$sp+256` access). It is reported here in the same document because
+the investigation concluded that it is an **upstream/shared VM semantics** issue,
+not a LoongArch64 port bug. Full evidence chain: `jit-crash-convergence.md` §14–§42.
+
+### Symptom
+
+A closure / named function used as a callback to an internal function
+(`array_map`, `array_filter`, `usort`) in a tight loop crashes deterministically
+with tracing JIT; calling the closure directly does not. Crash site:
+`execute_ex+72: ldptr.d $t0,$t0,0` dereferencing a NULL `opline`.
+
+### Root cause established
+
+- Each callback = one `zend_call_function → execute_ex(Cn) → leave → epilogue return`.
+  128 entries / 127 returns; the last entry has no return (the crash).
+- The crashing `execute_ex(Cn)` is entered normally (`ra = zend_call_function:1026`),
+  but its first opcode's handler is **JIT code**. The JIT trace inlines the closure
+  leave: it writes `EG(current_execute_data) = EX(prev)` (the internal call frame,
+  whose `opline == NULL`), then returns.
+- `execute_ex` sees a non-negative status and continues via
+  `+88: ld.d $s0, $s1, 488` (reload `ex` from `EG`), now pointing at the internal
+  frame. Next iteration `+64: ldptr.d $t0,$s0,0` reads `opline = 0`,
+  `+72: ldptr.d $t0,$t0,0` dereferences NULL → SIGSEGV.
+
+### Port-side causes explicitly ruled out (the point of this follow-up)
+
+We followed the exact checklist an upstream reviewer would ask about — **top-frame
+guard / `may_be_top_frame` / halt stub**:
+
+1. **Halt guard absent?** IR dump of the crashing trace shows only three `GUARD`
+   nodes, all targeting ordinary VM exits (`c_8/c_11/c_19`), none targeting
+   `jit_stub_trace_halt`. Machine-code dump of the inline-leave path contains
+   **no** `li.d $a0,-1` stub and no conditional branch to one — only `li.d $a0,2`.
+   → The guard is genuinely **not generated**, as designed.
+2. **Port modified the leave logic?** `diff` against pristine php-src 8.4.28:
+   - `zend_jit_ir.c`: 6 hunks, **all** LoongArch64 platform plumbing
+     (`IR_REG_*` definitions, `ZREG_*`, `IR_REGSET_PRESERVED`, `gpr/fpr[32]`,
+     `fixed_stack_frame_size`, `IR_USE_FRAME_POINTER` exemption).
+     `zend_jit_leave_func` and `zend_jit_leave_frame` are **byte-identical** to upstream
+     (8100 / 203 chars); `zend_jit_trace.c` is byte-identical too.
+   → **No port-side change to leave/top-frame handling.**
+3. **Guard generated but not taken?** Not applicable — compilation takes the
+   upstream path `may_be_top_frame = trigger!=ON_HOT_TRACE || !current_frame ||
+   !TRACE_FRAME_IS_NESTED(current_frame)`. A closure invoked through
+   `zend_call_function` is recorded as a **nested** frame, so `may_be_top_frame`
+   is **false** and no guard is emitted — exactly as upstream specifies.
+4. **Halt stub wrong?** Not reached; no stub exists on this path. We separately
+   verified the IR → codegen for the trace's own `RETURN` is correct: IR emits
+   `RETURN(..., const 2 = ZEND_VM_LEAVE)` and the backend emits `li.d $a0,2; ret`.
+   The a0=1 observed at the dispatch point is from `func_trace_helper`'s ENTER
+   continuation, a **different code path** (resolved in `jit-crash-convergence.md` §41).
+
+### Why this is upstream/shared semantics
+
+Upstream's model: when `may_be_top_frame` is false, the compiler assumes the
+frame is nested, so after leave the caller frame in `EG` is a **executable user
+frame** and `execute_ex` may reload it and continue. That assumption holds for
+ordinary user-to-user calls. It breaks for an **internal-function callback**:
+the caller frame is an internal call frame with `opline == NULL`, which is not
+executable as a user opcode frame.
+
+Because the leave/top-frame code is byte-identical to upstream, this is not a
+LoongArch64 port defect and cannot be fixed by patching the port's guard emission.
+The fix belongs in shared VM/JIT logic: `zend_jit_leave_func` must distinguish
+"nested frame whose caller is an executable user frame" from "nested frame whose
+caller is an internal call frame", or avoid the direct `EG → ex` reload when the
+reloaded frame has no `opline`.
+
+### Reproduction / config knobs
+
+- `opcache.jit=tracing`; `opcache.jit_max_exit_counters<=2` compiles the `$main`
+  loop trace (closure inlined, 0 exits) and **does not crash**; `>=4` compiles the
+  closure side trace (8 warmup exits, deopt/re-entry) and **crashes**. This is why
+  the bug is tied to the callback's trace-exit/re-entry path.
+- Minimal reproducer: `$f = fn($x) => $x * 2; for (...) array_map($f, [1,2,3]);`
+- All four fixes/rollbacks from sections 4–5 are already applied/reverted as noted;
+  the tree compiles and `opcache.jit=off` is fully stable.
+
+### Status
+
+No patch applied for this crash; no source changes for it. The port remains
+stable on all 10 benchmark workloads and the previously fixed `$this` case.
+We are asking upstream to confirm the analysis and advise on the correct fix
+location in the shared VM/JIT code.
