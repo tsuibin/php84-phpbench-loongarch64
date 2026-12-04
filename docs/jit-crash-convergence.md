@@ -738,3 +738,59 @@ JIT off 正常。所有 JIT 模式（function/1205/tracing）都崩，O=0 通过
 源码树回到已验证的正确版本（保留 d47aa428 return_int 修复），GitHub 已同步（2d77df6e）。
 无插桩、可编译、JIT off 正常。JIT on：10 个 iso workload 全过、br1（$this 双释放）全过、
 tp 正确。剩余已知问题：箭头函数闭包 use-after-free、跨函数 trace 正确性 bug。
+
+## 20. 定点 trace dump 对照（2026-12-04）—— 两处认知修正
+
+按用户要求，先做定点 trace dump 对照，从 `ovf_order.php` 切入验证"跨函数 trace
+累积/污染"假设，再回头打闭包 UAF。
+
+### 20.1 ovf_order：定义顺序假设被推翻，真正触发是"溢出返回类型 + 首次调用上下文"
+
+构造 `ovf_order.php` 参数化验证：
+- `nowarm`（m(50) 首次即在 `$r+=m(50)` 循环内调用）：r=7.17e23（错，仅一次值）
+- `warm_standalone`（先独立调用 m(50) 预热）：r=1594386（另一种错值）
+
+两分支**都错** → §19 猜的"定义顺序"不是触发条件。预热只改变错误模式，不消除错误。
+
+定点 IR dump 对照（`opcache.jit_debug=16777216/4096/32768`）：
+- 溢出场景（m(50)，返回 float）vs 不溢出场景（m(10)，返回 long）：
+  TRACE 1（m 循环）、TRACE 2（side trace）、TRACE 3（$main 外层循环）IR **几乎完全相同**，
+  只差常量（参数 10 vs 50）和地址；exit 信息也相同（两者都有 8 次 exit 3）。
+- 孤立对照：`fn` 返回字面 float、函数返回 float 的 `+=` 循环 → 全部正确（150）。
+- `ovf_isolate.php`：A(literal float)/B(预计算)/C(内联溢出)/D(原始错误场景) 全部正确——
+  即 D 在 A/B/C 预热后恢复正常。
+
+**结论**：差异不在 trace 结构，也不在 deopt 次数，而在**溢出后 m() 返回 float 时，
+外层 `$r+=m(50)` 消费该返回值出错**。这是"溢出路径返回值类型"与 trace 编译时类型假设
+不一致的问题，属跨函数 trace 类型污染，但"定义顺序"维度不成立。
+
+### 20.2 闭包 UAF：推翻 §18/§19 的"op_array 被释放"误判
+
+用 gdb watchpoint 重新定位，得到决定性证据，**推翻之前 core 分析的结论**：
+
+1. **闭包对象从未被提前释放**：watch 闭包 `op_array.opcodes` 字段，全程**从未触发写入**
+   （值稳定在 0x7fffd88d8c60）。§18 说"op_array 已 destroy"是**误读**——core 里的
+   `opcodes=0` 是因为 `func` 指针本身指错了地方，不是那块内存被清零。
+2. **崩溃帧是未初始化的调用帧**：崩溃时 `execute_data=0x7ffff72130b0` 的内存布局：
+   ```
+   +0x00 opline   = 0x0        ← 垃圾
+   +0x08 call     = 0x0        ← 垃圾
+   +0x10 func     = 0x120957b60 ← JIT buffer 地址（垃圾！有效应为闭包对象 0x7ffff7...）
+   +0x20 prev     = 0x7ffff7213020 ← 唯一正确（调用者帧）
+   ```
+   只有 prev 正确，其余全未初始化。
+3. **func 值从帧创建起就是错的**：watch `execute_data->func` 字段从未触发写入 →
+   JIT 创建该帧时就写入了 0x120957b60。`0x120957b60-0x38(zend_closure.func offset)`
+   仍是 JIT buffer 垃圾 → func_ref 来源本身就是坏的。
+4. **zend_call_function 传入的 func 是正确的**：`fci_cache->function_handler=0x7ffff727c038`
+   （闭包对象），但 `zend_init_func_execute_data` 后 call->func 变成 JIT buffer 地址。
+   条件断点确认崩溃帧**从未命中** `zend_init_func_execute_data`（若正常初始化 func 应正确）。
+
+**修正后的根因**：不是闭包对象生命周期/引用计数问题，而是 JIT 在 array_map 回调这条
+内联调用路径上，**构造了一个 func/opline/call 未初始化（或填了 JIT buffer 垃圾地址）的
+zend_execute_data 帧**，execute_ex 解引用 `OPLINE->handler`（execute_ex+72 `ldptr.d`）时崩溃。
+ZEND_CALL_RELEASE_THIS / 闭包 refcount 全部无关（gdb watch 显示 2↔3 正常波动）。
+
+**当前稳定状态**：源码树未改动（local == github committed）、无插桩、可编译。
+JIT on 主路径（10 iso workload + br1 + tp）全绿。两个剩余问题（跨函数 trace 类型污染、
+闭包内联调用帧未初始化）均已精确定位但需 JIT 帧构造/类型系统的结构性修复。
