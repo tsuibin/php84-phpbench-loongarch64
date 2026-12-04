@@ -1178,3 +1178,57 @@ execute_ex 的 user opcode loop。
 判断控制流是否错误地把已完成的 internal call 帧重新送入 user loop。
 
 **暂不修复、不套用旧补丁**（用户指示）。ovf 线继续挂住，不合并。
+
+## 25. 事件顺序追踪计划（2026-12-04）
+
+5 路径矩阵表明问题不依赖闭包也不依赖 array_map；所有 internal-function callback
+（array_map/array_filter/usort，闭包与命名函数）均崩，直接调用正常。§16 的
+return_int 状态码生成已覆盖，崩溃时 $a0 被 ex 指针覆盖非旧问题。
+
+**当前定性**：user callback 返回并恢复 internal call 帧后，internal function 的
+回调收尾/返回路径未被正确接续，控制权误入 execute_ex 的 user 帧分派。
+
+**下一步目标**：抓到崩溃前最后一次正常事件（callback leave 恢复 prev）与
+下一次错误事件（进入 execute_ex）之间，本应执行但被跳过的 internal call 收尾
+函数或 JIT 出口。纯 GDB 事件排序，不重建、不套 d47aa428。
+
+
+### 25.1 事件顺序追踪 + 配置对照（2026-12-04）
+
+GDB 事件序列（DO_ICALL / zend_call_function / execute_ex / leave / zif_array_map）
+确认崩溃前是完全正常的循环：
+```
+execute_ex(外层 0x...3020) → ZEND_DO_ICALL(array_map) → zif_array_map(0x...30b0)
+→ zend_call_function → execute_ex(闭包帧 0x...3120) → zend_leave_helper_SPEC
+→ 下一次 zend_call_function ……（循环数百次）→ 崩溃
+```
+每次 callback 帧 prev=EG(current_execute_data)=0x...30b0（array_map internal 帧），
+这是标准行为。崩溃不是 leave 后立即跳 execute_ex，而是某次 zend_call_function
+内部（调用 zend_execute_ex(call=0x...30b0) 时）——但这个 call 是 0x...30b0
+（internal 帧），说明那次回调复用了错误的帧地址。
+
+### 25.2 决定性配置对照：exit_counters 阈值
+
+| opcache.jit_max_exit_counters | 结果 | 编译的 trace |
+|---|---|---|
+| 1 / 2 | **不崩 4/4** | TRACE1 closure enter + **$main 外层循环 trace** |
+| 4 / 8 / 16 / 32 | **崩 0/4** | TRACE1 closure enter + **TRACE2 closure side trace** |
+| 8 + max_side_traces=0 | 仍崩 | side trace 被禁但退出计数仍高 |
+
+关键：崩溃与**哪条 trace 被编译**强相关——exit_counters 低时编译 $main 外层循环
+trace（安全路径），高时编译 closure side trace（崩溃路径）。禁用 side trace 不能
+避免崩溃，说明不是 side trace 本身，而是 exit counter 达到阈值后 JIT 选择的
+trace 编译路径/控制流不同。
+
+### 25.3 与用户假设的对照
+
+用户假设：callback 返回后没有继续 internal function 收尾，误入 execute_ex user loop。
+本轮事件序列确认回调循环本身正常，崩溃发生在 call_function 内部且帧地址错。
+配置对照进一步指向：**exit counter 阈值改变 JIT 的 trace 选择，进而改变 callback
+返回后的控制流**。这仍属"返回后控制流/状态处理"家族，但具体机制比"跳过收尾"
+更复杂——可能是 $main 外层 trace 被编译时提供了正确的返回分派，而 closure side
+trace 路径缺失它。
+
+**下一步**：对照 exit_counters=1（安全）与 8（崩溃）两种配置下，callback leave 后
+的控制流入口差异（JIT exit stub / trace exit target），确认是哪条路径漏了收尾。
+暂不修复、不套 d47aa428。
