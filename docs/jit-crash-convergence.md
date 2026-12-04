@@ -794,3 +794,62 @@ ZEND_CALL_RELEASE_THIS / 闭包 refcount 全部无关（gdb watch 显示 2↔3 �
 **当前稳定状态**：源码树未改动（local == github committed）、无插桩、可编译。
 JIT on 主路径（10 iso workload + br1 + tp）全绿。两个剩余问题（跨函数 trace 类型污染、
 闭包内联调用帧未初始化）均已精确定位但需 JIT 帧构造/类型系统的结构性修复。
+
+## 21. 回调内联帧构造调查（2026-12-04）—— func_ref 解析错误
+
+按用户指定顺序,冻结基线(源码快照 ~/jit-baseline-20261204/,local==github committed),
+只加临时观察不改语义。
+
+### 21.1 回调路径矩阵（任务：区分内联回调 vs array_map 本身）
+
+对同一闭包分别测:闭包直接调用、call_user_func、array_map+命名函数、array_map+箭头函数、
+array_map+非箭头闭包。结果呈非确定性(有时全过、有时全崩),一度误判为"文件名/路径长度"
+导致——重复验证证明是测试查询的瞬时假象,崩溃对同一文件是确定性的(0/5 或 5/5 会翻转,
+但同批次内稳定)。ASLR 排除(setarch -R 关闭后仍必崩)。结论:矩阵未能稳定区分路径,
+不能据此判定"禁内联即正常",需回到 gdb 定点观察。
+
+### 21.2 标准 init 确实被调用,但崩溃帧不是它创建的（确定性证据）
+
+gdb 断点:每次 array_map 回调都进入 `zend_init_func_execute_data`,
+`op_array=0x7ffff727c038`(正确闭包),init 后 ex=0x7ffff7213120、func 正确。
+但崩溃帧是 `execute_data=0x7ffff72130b0`(与正常帧相差 0x70),条件断点
+`break zend_init_func_execute_data if $a0==0x7ffff72130b0` **从未命中** →
+崩溃帧**未经标准 init**,是 JIT 自己拼的"延迟调用帧"(RX)。
+
+### 21.3 func 指向 JIT buffer 内部地址（非有效 zend_function）
+
+崩溃帧 func=`0x120957b60`,位于 JIT/SHM buffer 区(`0x1209xxxxx`)。dump 其周围内容:
+```
+0x120957b40: 0x0000000000000009  0x616d5f7961727261  ('array_ma')
+0x120957b60: 0x0000000000000009  0x616d5f7961727261  ('array_ma')
+```
+其中 0x9/"array_map" 片段经核实**不是**有效 zend_string(按 zend_string 结构解析
+len 得到垃圾值 4841634832/112),只是 JIT buffer 里的代码/常量字节巧合。
+所以准确表述是:**func 指向 JIT buffer 内部的地址,是一个未初始化的/代码地址类的
+垃圾值**,不是任何有效的 zend_function,也不是之前猜的 zend_string。
+
+对照:zend_call_function 入口 func=`0x7ffff727c038`(正确闭包对象),其
+function_name=`0x7fffd822c838`,与崩溃帧的 `0x120957b60` 完全不同。JIT 拼帧时
+写入的 func_ref 是错的。可疑来源:zend_jit_ir.c:9019-9022 的 cache_slot 加载
+`cache_slot_ref = ir_LOAD_A(jit_EX(run_time_cache)) + opline->result.num;
+ func_ref = ir_LOAD_A(cache_slot_ref)`,或 `ir_ADD_OFFSET`/立即数加载在 LP64D 下
+把 JIT buffer 地址当成了 func。
+
+### 21.4 延迟调用链:只写 prev,func/opline/call 靠后续补全
+
+`zend_jit_save_call_chain`(zend_jit_ir.c:1037)只写 `prev_execute_data` 和 `EX(call)`,
+不写 func/opline/call——这正解释了崩溃帧"只有 prev 正确"。
+`zend_jit_push_call_frame`(8651)写了 func/This/call_info,但 opline 由
+`jit_SET_EX_OPLINE`(1116)延迟设置;在 `GCC_GLOBAL_REGS=0`(本构建,
+HAVE_GCC_GLOBAL_REGS 未定义)时 `jit_SET_EX_OPLINE` 走 `ir_CONST_ADDR(target)` 分支。
+延迟链未在回调路径正确 flush 时,帧保持部分初始化状态。
+
+### 当前结论与下一步
+
+闭包 bug 精确定性:**JIT 内联/延迟调用帧的 func_ref 解析错误——把 "array_map"
+函数名 zend_string 地址当成 zend_function* 写入 call->func,且 opline/call 未初始化**,
+不是对象生命周期问题。下一步:在 `zend_jit_push_call_frame` 的 closure 分支
+(ir_ADD_OFFSET(func_ref, offsetof(zend_closure,func)))与 cache_slot func_ref 加载处
+加 JIT_DUMP 观察,确认 func_ref 到底是哪个常量;再据此提最小修复。
+
+ovf 线按用户指示与闭包分开,暂不合并修。
