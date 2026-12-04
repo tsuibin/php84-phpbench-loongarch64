@@ -1090,3 +1090,35 @@ trace 内写入/或该字段本就应在 leave 后有效）。这是下一步唯
 
 **结论**：链条精确到"array_map call 帧 opline 被写坏为 0"，比之前"未初始化帧"
 更准确。暂不修复（用户指示先钉死）。
+
+
+### 23.6 最终准确结论（推翻 23.5 的"opline 被写坏"）
+
+从 starti watch 0x...30b0+0 (opline) —— **从未有任何写入**，值恒为 0。
+结合 ZEND_INIT_FCALL 源码（zend_vm_execute.h:4070-4078）：
+```
+call = _zend_vm_stack_push_call_frame_ex(...);   // 写 func/This/call_info/num_args
+call->prev_execute_data = EX(call);
+EX(call) = call;                                  // 不写 opline
+```
+0x...30b0 是 **array_map 的 internal call 帧**，opline=0 是 internal 帧的**正常初始状态**
+（internal function 不需要 opline）。
+
+崩溃的真正原因：闭包回调 leave 后，`zend_leave_helper_SPEC+1652` 把
+`EG(current_execute_data)` 恢复成 `EX(prev) = 0x...30b0`（array_map internal call 帧），
+然后 `execute_ex+88` 把它当 **user function 帧** 加载，解引用 opline(0) 崩溃。
+
+即：**调用链恢复错位** —— 闭包帧的 prev 应是 user 帧（0x...3020），
+却被设成 internal call 帧（0x...30b0）。回溯：闭包帧由 `zend_call_function` 创建，
+其 `call = zend_vm_stack_push_call_frame(...)` 的 `prev_execute_data = EG(current_execute_data)`
+在那一刻 = 0x...30b0（array_map internal 帧）—— 这本身**也是 Zend 的正常行为**
+（闭包是从 array_map internal call 里调用的）。
+
+所以这不是单一错误写入，而是：**JIT 让闭包 trace 在"从 internal function 回调"的
+上下文里，未正确完成 leave/dispatch 就返回，导致 execute_ex 在错误的帧上下文里
+继续分派**。与 §16 的 `int_ret_reg=R0` 丢失 VM 状态码是同一类问题（VM 控制流状态码
+未被 JIT 正确处理），但发生在 internal-function callback 路径。
+
+**修复方向**：需检查 `zend_jit_leave_func` / callback 返回路径产生的 VM 状态码
+（0=CONTINUE/1=ENTER/2=LEAVE/-1=RETURN）是否正确——与 §16 的 surgical return_int
+修复同源，但这条路径可能没覆盖到。暂不做修复（用户指示先钉死）。
