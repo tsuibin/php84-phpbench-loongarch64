@@ -2239,3 +2239,47 @@ leave 写 EG=internal，但返回状态码仍是 1（ENTER 未更新为 -1）→
 更新为帧结束（RETURN/LEAVE），而非携带 ENTER 残留。不是"ENTER+internal 判断"。
 
 **状态**：不修复、不重建、不新增结构。源码干净 bit 5/5。
+
+
+## 39. IR 与后端对照结论（2026-12-04，方法转向后）
+
+按用户指示，从 GDB 现场取证转向 IR/后端对照，三步。
+
+**Step 1 — IR 导出（干净，1 次尝试）**：
+- TRACE-1: `RETURN(l_63, c_29)`，c_29 = **int32_t 2 (ZEND_VM_LEAVE)**
+- TRACE-2: `RETURN(l_57, c_27)`，c_27 = **int32_t 2**
+- 内联 leave 后的 RETURN 常量是 2，**不是 1**
+
+**Step 2 — 发射点定位**：
+- IR folding: `IR_RETURN` + int 类型 → `IR_RETURN_INT`；loongarch 与 aarch64 一致
+- emit switch: `case IR_RETURN_INT: ir_emit_return_int(...)`（生成 .h 11248，与 aarch64 一致）
+- int_ret_reg: loongarch=R0（零寄存器占位符），aarch64=X0（真寄存器）
+- §16 的 d47aa428 修复：ret_reg==R0 时 `addi.d r4, r0, #(val)` 直写 $a0
+
+**Step 3 — LoongArch 后端机器码对照（决定性）**：
+JIT trace 退出路径反汇编：
+```
+0x7fffe0001278: li.d $a0, 2        ← ZEND_VM_LEAVE(2) 正确写入
+0x7fffe000127c..12a4: 恢复 callee-saved 寄存器
+0x7fffe00012b4: ret                ← 返回 execute_ex+80
+```
+**IR 正确(2)、后端发射正确($a0=2)、机器码正确**。第一分支"后端常量/返回值 bug"**不成立**。
+
+**关键判定**：用户停止条件的第二分支触发——**IR 本身就正确输出 ZEND_VM_LEAVE(2)**，
+机器码也正确。崩溃不是状态码生成/传递问题，而是 **LEAVE(2) 语义**：
+execute_ex 收到 2 → +88 从 EG 重载 caller 帧继续 —— 此时 EG=internal 帧(opline=0)，
+不是可执行的 user 帧 → opline=0 崩溃。
+
+这与 §38.1 的"7 次 ENTER"是两条不同的执行路径：
+- 7 次 a0=1(ENTER)：JIT trace 逐 opcode 接续
+- 最终 LEAVE(2)：trace 结束返回，execute_ex 从 EG=internal 重载 → 崩
+
+**结论**：不是后端 bug（IR+机器码都正确），也不是 trace 编译把接续当正常退出
+（IR 正确输出 LEAVE）。问题是 **LEAVE 接续时 EG=internal 帧无 opline**——
+标准 VM 假设 LEAVE 后 caller 是可执行 user 帧，internal callback 违反该假设。
+
+**按用户停止条件**：IR 层正确、后端正确 → **停止单点补丁修复**。
+这属于与上游共享的 VM 接续语义问题，转 upstream-help-request.md 材料方向。
+不扩大 d47aa428、不改后端常量、不做症状判断。
+
+**状态**：不修复、不重建、不新增结构。源码干净 bit 5/5。
