@@ -1959,3 +1959,43 @@ a0 的确切来源尚未 100% 钉死（快路径 tail-call 是实证机制，但
 - 不合并 ovf 线
 
 **状态**：草案，未改源码。
+
+
+### 33.3 最终窄核实结果（a0 真实来源钉死）
+
+**关键实验**：在最后一次 `zend_leave_helper_SPEC(ex=Cn)` 处 `finish`，读返回到 +80 的 a0：
+```
+LV enter ex=0x7ffff7213120
+LV finish pc=0x120463ea0 a0=-1(0xffffffffffffffff) EG=0x7ffff72130b0
+```
+**leave 返回是 a0=-1 (ZEND_VM_RETURN)，EG=internal 帧 —— 完全正常！**
+`blez $a0` 会跳 +144 函数尾声，execute_ex(Cn) 正确退出返回 zend_call_function。
+
+**所以崩溃路径不是 leave 返回**：
+- leave 返回 → a0=-1 → 正常退出（这是每次 callback 的正常路径）
+- 崩溃那次 H260：a0=1 或 ex 指针、EG=internal → 是**另一次到达 +80**，
+  来自循环内 +88 reload 后的重新分派，不是 leave 返回
+
+**精确定位（第 251~260 次 +80 追踪）**：
+- H251: a0=-1, EG=internal（leave 返回，正常退出）
+- H252~258: a0=1, EG=Cn（ENTER，新 callback 重入，正常）
+- H260: a0=1, **EG=internal**（ENTER 状态但 EG 已变 internal！）
+
+**异常本质**：H260 的 a0=1(ZEND_VM_ENTER)表示"从 EG 重载新帧继续"，
+但此时 EG=internal 帧(opline=0)。这是**状态与帧不一致**：
+ENTER 状态码期望 EG 是可执行的 user 帧，实际却是 internal 帧。
+
+**结论**：不是 a0 没写合法状态码（a0=1 是合法的 ENTER），
+而是 **ENTER 时 EG 指向了不该继续执行 user opcode 的 internal 帧**。
+这回到形态 2A 的核心：callback 执行层在完成 Cn 后不应再以 ENTER 接续 caller。
+
+**a0=ex 指针现象**：崩溃后寄存器读到的 a0=ex 指针是 +68 move a0,s0 的残留，
+不是真正的分派状态码（H260 真实 a0=1）。之前基于崩溃现场 a0 的推断需修正。
+
+**对草案的影响**：
+- 2B（helper 漏写 a0）**基本排除**——leave 返回 a0=-1、快路径 a0=1 都是合法状态码
+- 2A（callback 执行层结束边界）**升级为首选**：问题在 ENTER 接续时 EG=internal 帧
+- 落点：确保 ENTER 状态码只在 EG 是可执行 user 帧时使用；callback 层完成 Cn 后
+  应走 RETURN(-1) 退出，而非 ENTER(1) 接续
+
+**状态**：不修复、不重建、不合并 ovf。源码干净 bit 5/5。
