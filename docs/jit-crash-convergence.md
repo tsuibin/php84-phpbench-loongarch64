@@ -2096,3 +2096,33 @@ callback 栈层。仍需确认 H260 是：
 - 2B 标记为"候选已挂起"（不是完全排除所有 ABI 问题）
 - ovf 线继续独立调查
 - 基线保持干净，不重建、不应用补丁
+
+
+## 35. 收尾后补充收敛：入口-+80-返回 映射（2026-12-04）
+
+按"继续收敛"要求，建立 execute_ex(Cn) 入口与 +80 命中的精确映射，回答窄未决点。
+
+**映射（E=入口, P=+80, R=函数尾声返回）**：
+```
+E1(entry sp=0x...f2d0) → P1(a0=0,EG=Cn) → P2(a0=-1,EG=internal) → R1(ret sp=0x...f2d0) → E2...
+```
+即**每次 callback = 一次独立 execute_ex(Cn) 调用**，完整走
+entry → handler 循环 → leave(a0=-1) → 函数尾声返回 zend_call_function:1026。
+变量 sp/ra 在每次调用都一致（sp=0x...f2d0, ra=zend_call_function:1026）。
+
+**窄未决点的回答**：
+- H251(a0=-1,EG=internal) 是**第 N 次 callback 的 leave 返回**，该次 execute_ex(Cn) 已函数尾声退出
+- H260(a0=1,EG=internal) 属于**另一次（后续）callback 调用**的执行层（同为 sp=0x...f2d0、
+  ra=zend_call_function:1026 的独立调用）
+- 所以 H260 **是"下一次 callback 执行期间的 ENTER"**，不是"H251 返回后的同层接续"
+
+**这意味着**：问题不在"某层 leave 后没退出同层接续"，而在**某次新 callback 执行期间，
+产生 ENTER(1) 时 EG 已被置为 internal 帧**——ENTER 的产生者与 EG 设置顺序/来源。
+
+**对 2A 落点的修正**：
+- 不是"callback 层完成 Cn 后需显式结束边界"（每次都已正确函数尾声退出）
+- 而是查"ENTER 状态码的产生时机与 EG=internal 的设置者"——即某次 callback 执行中，
+  谁在产生 ENTER 前把 EG 改成了 internal 帧
+- 落点更可能在 JIT deopt 出口或 helper 返回路径，而非 zend_call_function 边界
+
+**状态**：仍是假设性收敛，不修复、不重建、不新增结构。源码干净 bit 5/5。
