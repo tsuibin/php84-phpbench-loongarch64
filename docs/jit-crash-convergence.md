@@ -1396,3 +1396,33 @@ TRACE 1/2 都 "compiled"（编译成功），所以 -1 不是编译失败直接�
 **当前状态**：不修复、不重建。这条线把 §16 的 VM 状态码家族又推进了一步：
 不只是 return_int 写值，trace helper 的 `return -1` 也会把脚本级 RETURN
 语义错误地传给 callback 的 execute_ex。
+
+
+### 27.2 完整根因链闭合（trace tracing 中的 RETURN → HALT → -1 → 崩溃）
+
+GDB 确认：内层 execute_ex(s0=闭包帧)的 handler 是 `zend_jit_func_trace_helper`
+(0x7ffff713e0f0)，它 tail-call 到 `zend_jit_trace_counter_helper`。
+- 该 helper 在 trace 计数归零时调用 `zend_jit_trace_hot_root`
+- hot_root 内部 `zend_jit_trace_execute` 在 **tracing closure 的 RETURN opcode**时，
+  opcode handler 返回 `rc < 0` (ZEND_VM_RETURN=-1，RETURN 的正常语义)
+  → zend_jit_vm_helpers.c:953/967 设 `halt = ZEND_JIT_TRACE_HALT`
+  → hot_root `ret = -1` (zend_jit_trace.c:8134/8527)
+  → counter helper `return -1` (zend_jit_vm_helpers.c:376)
+- handler 返回 -1 → execute_ex+84 `blez $a0` 进入 RETURN 路径：
+  `EG(current_execute_data) = EX(prev)` = array_map internal 帧 0x...30b0
+- 控制权回到 zif_array_map，但 current 已是 internal 帧；下次 callback 调用
+  zend_call_function 用它当 call → zend_execute_ex(internal frame) → opline=0 崩溃
+
+**这是完整因果链**：closure 的 RETURN 在 tracing 时产生的 HALT/-1 被当作
+"脚本级 ZEND_VM_RETURN"一路传回，污染了 array_map callback 的调用链状态。
+与 §16 的 VM 状态码家族一致，但这是**第三处生成点**：
+§16=return_int 写值、§26=trace helper 的 return -1、本轮=tracing RETURN 的 HALT 传播。
+
+**为何 ec=1/2 安全**：闭包被内联进 $main trace，closure 的 RETURN 不在
+tracing 上下文中被重新记录（不触发 func trace 计数归零/hot_root），不产生 -1。
+ec≥4 时 closure 独立 trace + func trace helper 计数归零 → 触发链。
+
+**状态**：不修复、不重建、不合并 ovf。报告 §27 已记录完整链。
+下一步（若继续）：确认 `zend_jit_trace_counter_helper` 的 `return -1` 在
+"从 internal function callback 进入的 closure trace" 场景是否应被特殊处理，
+而不是让 -1 泄漏到 callback 的 execute_ex。这是最小修复候选的落点，但需用户决定。
