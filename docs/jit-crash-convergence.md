@@ -1053,3 +1053,40 @@ execute_ex 重载坏帧 → 解引用 NULL opline。
 **暂不做修复**（用户指示：先钉死再修）。候选修复方向待定，需确认
 `ZEND_DO_ICALL` handler 里 `$s3` 的错误来源：是 JIT 生成的 handler 代码，
 还是标准 VM handler 在本移植的 ABI/寄存器下算错了 execute_data 偏移。
+
+
+### 23.4 链条再往前推：EX(call)=0x...30b0 由标准 ZEND_INIT_FCALL 分配
+
+从 starti watch 外层帧 EX(call)(0x...3028)，第一次写成 0x...30b0 的是：
+```
+pc = 0x1204462f8 <ZEND_INIT_FCALL_OFFSET_SPEC_CONST_HANDLER+136>
+  0x1204462ec: st.d    $t1, $t0, 48    // call->prev_execute_data = $t1
+  0x1204462f0: stptr.d $s1, $s0, 0     // call->func = $s1 (array_map zend_function)
+  0x1204462f4: st.d    $t0, $s0, 8     // EX(call) = call (0x...30b0)
+```
+即 0x...30b0 是 `ZEND_INIT_FCALL` 为调用 array_map 分配的**正常 internal call 帧**
+(func=array_map，有效)。随后 ZEND_DO_ICALL 把它设为 current_execute_data
+(handler line 1341 `EG(current_execute_data)=call`)——这也是标准行为。
+
+**因此链条修正**：0x...30b0 本身是合法的 array_map call 帧，不是"垃圾/未初始化帧"。
+崩溃发生在 array_map 执行期间调用闭包时：闭包帧 prev 被写成 0x...30b0（合法），
+闭包 leave 恢复 current_execute_data=0x...30b0（合法），但此时 **0x...30b0 的
+opline 字段变成 0** —— 这个 internal call 帧在 array_map 执行期间被 JIT 或
+闭包回调路径写坏了 opline。
+
+### 23.5 最终定位（修正后）
+
+铁证汇总：
+- 0x...30b0 是 ZEND_INIT_FCALL 分配的合法 array_map call 帧（func 有效）。
+- 崩溃前它被写入 current_execute_data（ZEND_DO_ICALL，标准）。
+- 闭包帧 prev=0x...30b0（zend_init_func_execute_data+40 写，标准）。
+- 闭包 leave 恢复 EG(current_execute_data)=0x...30b0（标准）。
+- execute_ex 重载 ex=0x...30b0，但 **opline=0** → 崩溃。
+
+所以真正的问题是：**array_map 的 internal call 帧（0x...30b0）在回调闭包执行
+期间，其 opline 字段被写坏成 0**。谁写坏 opline 尚未定位（需对 0x...30b0+0
+设 watch，但之前从 starti 的 watch 未触发——可能因为 opline 由 JIT 代码在
+trace 内写入/或该字段本就应在 leave 后有效）。这是下一步唯一待定点。
+
+**结论**：链条精确到"array_map call 帧 opline 被写坏为 0"，比之前"未初始化帧"
+更准确。暂不修复（用户指示先钉死）。
