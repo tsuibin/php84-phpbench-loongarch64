@@ -1531,7 +1531,7 @@ callback 后为什么继续循环。三组证据：
 (3) RETURN 分支后是否跳出循环，还是从 EG 重载继续分派。
 
 
-### 30.1 决定性认知修正：不是 -1，是 JIT handler 不写 $a0 导致负指针误判
+### 30.1 决定性认知修正：不是 -1，是 JIT handler 不写 $a0 导致 a0 残留 ex 指针落入 reload 分支
 
 **推翻 §27-29 的 "-1 状态码" 结论**：
 
@@ -1551,8 +1551,11 @@ execute_ex+84: blez   $a0, RETURN分支   ; a0<0 → RETURN
 CALL 模式下 handler 用 **$a0 返回状态码**（0=CONTINUE/1=ENTER/2=LEAVE/-1=RETURN）。
 - C handler：`return 0` 会写 $a0=0 → 正常继续
 - **JIT 生成的 trace 作为 handler 是 void 返回，不写 $a0** → a0 残留 `move $a0,$s0` 的 **ex 指针**
-- ex 指针 `0x7fff...` 在 LP64 下作为**有符号数最高位为 1**（`blez` 按 64 位有符号判断）→ 被当成负数 → 走 RETURN 分支！
-- RETURN 分支恢复 `EG = EX(prev)` = internal 帧 → 循环重载 internal 帧 → opline=0 → 崩溃
+- **修正**：`blez` 是 64 位判断，`0x7ffff72130b0` 的 bit63=0，是**正数**，不会被判为 RETURN
+- 实际路径：`beqz $a0`(a0≠0，不跳) + `blez $a0`(a0>0，不跳) → 顺序执行到
+  `execute_ex+88: ld.d $s0,$s1,488`（从 EG 重载 ex）→ 这是 **ZEND_VM_ENTER/LEAVE 的 reload 分支**
+- EG 此时已被 (§27-29 的 trace HALT/leave 路径) 恢复成 internal 帧 → s0=internal 帧 →
+  下一轮 +64 取 opline=0 → +72 解引用 NULL → 崩溃
 
 **这才是 LoongArch 移植的核心 bug**：JIT trace 作为 opcode handler 时，没有按 C ABI 把
 VM 状态码（0）写进 $a0。x86/aarch64 的 JIT trace 入口会正确设置返回寄存器。
