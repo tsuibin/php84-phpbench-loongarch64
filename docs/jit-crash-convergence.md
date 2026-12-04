@@ -1122,3 +1122,59 @@ EX(call) = call;                                  // 不写 opline
 **修复方向**：需检查 `zend_jit_leave_func` / callback 返回路径产生的 VM 状态码
 （0=CONTINUE/1=ENTER/2=LEAVE/-1=RETURN）是否正确——与 §16 的 surgical return_int
 修复同源，但这条路径可能没覆盖到。暂不做修复（用户指示先钉死）。
+
+## 24. 同源验证：internal callback 返回 vs §16 return_int（2026-12-04）
+
+按用户指示，以"验证同源"而非"复用补丁"方式推进。
+
+### 24.1 正常/异常对照矩阵（5 路径）
+
+| 路径 | 结果 |
+|---|---|
+| array_map + 箭头闭包 | 崩 0/5 |
+| array_map + 普通闭包 | 崩 0/5 |
+| array_map + 命名函数 | 崩 0/5 |
+| array_filter + 闭包 | 崩 0/5 |
+| usort + 闭包 | 崩 0/5 |
+| 闭包直接调用（不经过 internal function） | 正常 5/5 |
+
+**关键**:所有 internal function 回调路径都崩（含命名函数），只有直接调用正常。
+这不是"array_map+closure 特有"，而是**通用 internal-function callback 返回后
+状态/分派缺陷**。
+
+### 24.2 §16 修复（d47aa428）覆盖范围核对
+
+d47aa428 = `ir_emit_return_int`：当 `int_ret_reg=R0` 占位符时，常量/寄存器返回值
+直写 `$a0`(r4)。覆盖的返回点：`zend_jit_leave_func` 的
+`ir_RETURN(ir_CONST_I32(2)) // ZEND_VM_LEAVE`（zend_jit_ir.c:11240），
+以及 `zend_jit_trace_return` 的 `ir_RETURN(2)`（:17287）。
+
+对照 IR：
+- af-am（崩溃）：`RETURN(l, c_29/c_27)`，c_29=2 → **走 §16 修的常量路径，状态码 2 正确写入 $a0**
+- af-min（正常）：也返回常量状态码
+
+对照机器码：崩溃时 `tp=0x7ffff7f8a040`（FP/$tp 修复有效），
+`a0=0x...30b0` 是 execute_ex+68 `move $a0,$s0` 覆盖的 ex 指针，不是状态码。
+状态码在更早的 handler 返回处已被消费（外层循环 a0=0=CONTINUE 正常）。
+
+**结论**：状态码生成本身正确（§16 已覆盖），问题在状态码 2=ZEND_VM_LEAVE 被消费后
+的控制流 —— 对 user 帧，LEAVE 应回到 caller 的下一条 opcode；但 callback 的 caller
+是 internal call 帧（DO_ICALL 已执行完、opline=0），VM/JIT 错误地继续用这个帧进
+execute_ex 的 user opcode loop。
+
+### 24.3 与 §16 的同源性判定
+
+- **共同抽象**：VM 控制流状态码 / 返回后分派路径未被正确处理。
+- **差异**：§16 是状态码**生成**丢失（int_ret_reg=R0 写零寄存器）；本问题是状态码
+  生成正确，但**消费/分派**错误（LEAVE 后按哪种帧类型推进）。
+- **判定**：**同一家族，但非同一生成点**。§16 的 d47aa428 不应直接扩大到 callback
+  路径 —— 状态码生成已正确，盲目补写不会修复分派错误，反而可能破坏栈恢复。
+
+### 24.4 下一步（用户指定：先钉死再修）
+
+需确认 internal-function callback 返回后，谁负责把控制权导向"internal call 收尾"
+（ZEND_DO_ICALL 之后的 opline 推进），而不是重新进入 user opcode loop。
+在 ZEND_DO_ICALL / zend_leave_helper_SPEC / execute_ex 三处记录帧类型与来源，
+判断控制流是否错误地把已完成的 internal call 帧重新送入 user loop。
+
+**暂不修复、不套用旧补丁**（用户指示）。ovf 线继续挂住，不合并。
