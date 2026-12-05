@@ -3029,3 +3029,333 @@ Cn(0x...4120)->prev = 0x...40b0   ← internal 帧
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
 这是架构层的基础发现,比之前所有动态推断都更可靠(纯编译配置+源码结构)。
+
+
+## 62. 源码级收敛：counter helper 的 ENTER(1) 是 +88 错误重载的直接来源（2026-12-05）
+
+用户继续。全程只读源码,不碰基线、不重建。
+
+**源码事实(全部 CALL 模式分支)**:
+
+1. `Zend/zend_vm_execute.h:64347-64355` execute_ex 主循环尾:
+```c
+if (EXPECTED(ret > 0)) {
+    execute_data = EG(current_execute_data);   /* 就是 +88 */
+    ZEND_VM_LOOP_INTERRUPT_CHECK();
+} else {
+    ...
+    return;
+}
+```
+`ret` 来自 handler 返回值:`ret==0` 跳过该块继续循环,`ret<0` 返回,`ret>0`(ENTER=1/LEAVE=2)
+**才**从 EG 重载 ex。即 +88 的唯一入口是正数状态码。
+
+2. `ext/opcache/jit/zend_jit_vm_helpers.c:371-385` `zend_jit_trace_counter_helper`:
+```c
+if (zend_jit_trace_hot_root(execute_data, opline) < 0) {
+    return -1;          /* 仅 HALT 时 */
+}
+...
+return 1;               /* hot_root 正常结束后无条件返回 ENTER(1) */
+```
+CALL 模式下,只要 trace 记录/编译正常收尾(counter helper 的热路径被走到),counter helper
+就**无条件返回 1**,迫使调用它的 execute_ex 走 +88 从 EG 重载 execute_data。
+
+3. `ext/opcache/jit/zend_jit_vm_helpers.c:957-975` trace 记录器在 CALL 模式用
+`rc = handler(...)` 调用 opcode handler;对 `rc>0`(ENTER/LEAVE)它自己也用
+`execute_data = EG(current_execute_data); opline = EX(opline);` 跟随帧切换;
+对 `rc<0`(RETURN)置 `stop=RETURN|HALT` 后 break,**但不恢复 EG**。
+即 trace 记录器可以在记录期间把 EG 改到另一个帧,并在非 HALT 停止时把那个 EG 留给外层。
+
+**与既有冻结证据的闭合关系**:
+- §53:最后 2 次 leave 的 ra=zend_jit_trace_execute+992 → -1 被记录器消费
+- §59/§60:崩溃时 ex=EG=Cn->prev(internal 帧)、opline=0
+- §52:最后一次 `LR a0=-1` 后没有 NEG(+80 a0=-1)/EPI —— 但注意 §52 的 NEG 断点**只计 a0=-1,
+  漏掉 a0=1**。若最后一次到达 +80 的其实是 counter helper 返回的 `ret=1`,则正好走 +88
+  重载 EG(internal)→ +64 opline=0 → +72 解引用崩溃,与 §52 的"缺一次 NEG/EPI"完全吻合。
+
+**结论(源码级,运行时 a0 待确认)**:
+"+88 从 EG 重载错误帧"的直接来源已定位到 `zend_jit_trace_counter_helper` 的 `return 1`
+与 trace 记录器留下的 EG(internal 帧)的组合。这是 CALL 模式特有:HYBRID 分支
+(`zend_jit_vm_helpers.c:372-374,379-382`)用全局寄存器做帧切换,不返回状态码、不触发 +88。
+
+**唯一待确认的一手数据**:崩溃前最后一次 +80 处 a0 的实际值(1 还是 -1)。
+若为 1,则整条链闭合;若为 -1,则需回到 §53 的 HALT 消费路径继续查。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+
+
+## 63. 运行时确认：崩溃前最后一次 +80 的 a0=1（2026-12-05，链条闭合）
+
+用户继续。只读 gdb 取数,不碰源码、不重建。
+
+**取数方法**:
+- 复现:`/tmp/bench-one.php arrayMap 2000` + tracing JIT +
+  `-d opcache.jit_max_exit_counters=8`,8/8 崩溃(比 af-am/bench-one 其他参数更稳定)。
+- gdb 断点:`execute_ex+80 (0x120463ea0)` 条件 `$a0 != 0` 记录**全部非零状态码**;
+  `0x12048e0dc` 记录 leave 返回值与 ra。
+- 地址先用 `info address execute_ex` + `x/10i` 校验:+80=beqz、+84=blez、
+  +88=`ld.d $s0,$s1,488`,与 §59 的冻结证据一致。
+
+**结果(138 次非零 a0)**:
+```
++80 a0=-1 : 127 次
++80 a0=1  :  10 次
++80 a0=2  :   1 次
+```
+
+**崩溃前最后序列(决定性)**:
+```
+LR a0=-1 ra=0x7ffff713e6c0    ← leave 返回 -1 给 zend_jit_trace_execute(记录器消费)
++80 a0=-1                      ← 一次 -1 确实到达 execute_ex
++80 a0=1  ×7                   ← counter helper 的 ENTER(1)
+LR a0=-1 ra=0x7ffff713e6c0    ← 再一次 trace 记录器消费 leave -1
++80 a0=1                       ← ★ 最后一次状态码 = 1 → +88 从 EG 重载
+SIGSEGV at execute_ex+72 (0x120463e98)
+```
+
+**结论:§62 的源码级推断被运行时证据确认,整条链闭合**:
+1. trace 记录器消费 leave 的 -1(ra=zend_jit_trace_execute),并在记录过程中把 EG
+   改到 internal 帧(§59/§60 冻结证据:EG=internal=Cn->prev)。
+2. hot_root 正常收尾 → counter helper `return 1`(§62 源码事实)。
+3. execute_ex 在 +80 看到 a0=1 → +88 从 EG 重载 ex → ex=internal 帧、opline=0。
+4. +64/+72 解引用 NULL → SIGSEGV。
+
+**为什么 §52 的 NEG 计数少一次**:§52 的断点是 `a0 == -1`,漏掉了这 10 次 `a0=1`。
+补上后 LR/NEG/EPI 计数矛盾自然消失,不再需要"-1 被吞掉"的中间假设。
+
+**归属**:CALL 模式特有。`zend_jit_vm_helpers.c:372-374,379-382` 的 HYBRID 分支
+用全局寄存器切帧,不返回状态码、不触发 +88,所以上游主流平台看不到。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+链条已闭合,按停止规则本轮收束;修复方向(若日后授权)应针对 counter helper 的
+`return 1` 与 trace 记录器遗留 EG 的组合,而不是再追状态码传递。
+
+
+## 64. 运行时决定性证据：最后一次 +80 的 EG≠s0（2026-12-05）
+
+用户继续收敛。只读 gdb 取数,不碰源码、不重建。
+
+**方法**:同 §63,但在 `+80 (0x120463ea0)` 同时记录 `a0`、`EG(current_execute_data)`
+(地址 `0x1208cbd28`,已用 `p &executor_globals.current_execute_data` 校验为
+`executor_globals+488`)和 `$s0`(当前 ex)。
+
+**结果**:
+- 正常 leave 轮(`a0=-1`):`EG=0x7ffff7214160 s0=0x7ffff72141d0`
+  (EG=prev=internal 帧,s0=closure 帧,正常 leave 后状态)
+- 7 次 `a0=1`:`EG=s0=0x7ffff72141d0`(EG 与当前 ex 相同,+88 重载幂等无害)
+- **最后一次 `a0=1`:`EG=0x7ffff7214160 s0=0x7ffff72141d0`(EG≠s0)**
+- 紧接着 SIGSEGV at `execute_ex+72 (0x120463e98)`
+
+**结论:"ex 被 EG 覆盖成 internal 帧"首次获得运行时逐点直接证据**:
+- 最后一次 `+80 a0=1` 时,EG 指向 internal 帧(0x...4160,与所有正常 leave 轮里
+  EG=prev 的值一致),而 `$s0` 仍是 closure 帧(0x...41d0)。
+- `+88` 的 `ld.d $s0,$s1,488` 执行后,ex 变成 internal 帧、opline=0 →
+  +64/+72 解引用 NULL → SIGSEGV。
+- 与 §59/§60 的 core 冻结证据(ex=EG=Cn->prev=internal 帧)完全吻合;
+  之前只有静态/冻结快照,现在有了崩溃瞬间的运行时序列。
+
+**为什么前 7 次 `a0=1` 不崩**:那些时刻 EG==s0(同一帧),+88 重载是幂等的;
+只有最后一次 EG 被 trace 记录器留在 internal 帧,才触发错位。
+(启动期另有 2 次 `a0=1` 的 EG≠s0,属正常 ENTER 新帧,不崩。)
+
+**归属仍为 CALL 模式特有**:HYBRID 分支(`zend_jit_vm_helpers.c:372-374,379-382`)
+不返回状态码、不触发 +88,所以主流平台看不到。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。本轮到此收束。
+
+
+## 65. 归因纠正：a0=1 的来源是 JIT buffer 内的 handler，不是 C counter helper（2026-12-05）
+
+用户继续收敛。只读 gdb 取数,按 §44 方法论先确认"实际调用的 handler 是谁",再谈归因。
+**本节纠正 §62/§63/§64 的归因。**
+
+**动机**:§62 把 `+80 a0=1` 归到 `zend_jit_trace_counter_helper` 的 `return 1`(C 代码),
+但 §47 早已实测 JIT exit stub 会主动设 a0=1。两者都可能在源码里"返回 1",必须用证据区分。
+
+**方法**:在 `+76 (0x120463e98, jirl $ra,$t0,0 调用 handler 前)`记录 `$t0`(本次实际调用的
+handler 地址),在 `+80 且 a0!=0` 时输出 `last_handler`。另起 PHP 进程读 `/proc/PID/maps`
+校验该地址落在哪段映射。
+
+**结果**:
+- 所有 `a0=-1` 事件:handler=`0x7fffd88d90f0` 或 `0x7fffd88d90d0`
+- 所有 `a0=1` 事件(含最后一次):handler=`0x7fffd88d90d0`
+- `/proc/PID/maps` 实测:opcache.so 的 text 在 `0x7ffff2ad0000-0x7ffff2bdc000`;
+  JIT 共享内存在 `0x7fffdc000000-0x7fffe4000000 rw-s /dev/zero`(另一次运行)
+- `0x7fffd88d90d0` 距 opcache.so text 约 0x6a00000,**不可能属于 opcache.so**;
+  它落在 0x7fff... 的 mmap 区,与 JIT buffer 同段
+
+**纠正**:
+- §62/§63/§64 中"a0=1 来自 counter helper 的 `return 1`"的归因**作废**。
+  源码事实(counter helper 确实 `return 1`)没错,但它不是本次观测到的 a0=1 的来源。
+- 实际来源与 §47 一致:**JIT buffer 内的 handler(trace/exit stub)把 a0 设为 ENTER(1),
+  且不写 EG**。
+
+**链条改写(归因修正后)**:
+trace 记录器消费 leave 的 -1 并把 EG 留在 internal 帧(§59/§60) → JIT handler 返回
+ENTER(1) → execute_ex +88 从 EG 重载 internal 帧 → opline=0 → +72 解引用崩溃。
+
+**不变的部分**:
+- §63/§64 的运行时逐点证据(最后 a0=1、EG≠s0)全部有效,只是来源归因修正。
+- CALL 模式特有性不变(HYBRID 不返回状态码、不触发 +88)。
+- 修复方向须改:**不再是"counter helper 的 return 1",而是"JIT handler 返回 ENTER 时
+  EG 指向 internal 帧"这一组合**——即 trace 记录器消费 leave 后遗留 EG 的恢复问题。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。本轮到此收束。
+
+
+## 66. 再纠正：§65 的"handler=JIT buffer"是断点位置错了（2026-12-05）
+
+用户继续收敛。只读复核,发现 §65 的取证本身有硬错误,必须撤销。
+
+**§65 的错误根源:断点放错指令**:
+- §65 写"在 +76 (0x120463e98, jirl 调用 handler 前)记录 $t0"——但 `x/10i` 早已给出:
+  - `0x120463e98 = execute_ex+72: ldptr.d $t0,$t0,0` (从 opline 取 handler)
+  - `0x120463e9c = execute_ex+76: jirl $ra,$t0,0` (真正调用 handler)
+- 所以 §65 捕获的 `$t0` 是 **opline 指针**,不是 handler。
+- 证据:0x7fffd88d90d0 / 0x7fffd88d90f0 相差 0x20 = sizeof(zend_op),且反汇编出来是
+  `.word` 数据(zend_op 结构),不是代码。它们落在 opcache 的 op_array SHM,不是 JIT code。
+
+**正确断点(+76 = 0x120463e9c)的结果**:
+- 前两次 `a0=1`(EG≠s0 的早期 benign 事件)handler=`0x120488710`,
+  `info symbol` = **ZEND_DO_FCALL_SPEC_RETVAL_UNUSED_HANDLER**(静态 VM handler,正常 ENTER)
+- 崩溃那一次 GDB 在 commands 里 `continue` 时报
+  `Cannot insert breakpoint 0 / Cannot access memory at 0x7fffe0001130`,
+  没能捕获到最终 handler
+- 直接在 +80 读 `$t0` 得到 nil(调用方保存寄存器,已被 handler 破坏),无残留可用
+
+**结论/撤销**:
+- **§65 的归因(JIT buffer handler)作废**——它基于错放的断点,证据是 opline 不是 handler。
+- §62 的"counter helper 的 return 1"也**仍未证实**(不能因 §65 被撤销就默认它成立)。
+- 目前**对 a0=1 的来源只能说"未定位"**;solid facts 只剩:
+  - §63:崩溃前最后一次 +80 的 a0=1
+  - §64:该次 EG≠s0(EG=internal、s0=closure)
+  - §48:leave 写 EG=internal 与 exit stub 的 ENTER(1) 来自不同 handler 返回、错位组合
+- 上游主流平台是否同样存在此路径,仍无结论。
+
+**下一步方向(仍只读)**:若要定位最终 handler,必须按 §58 每轮锚定 JIT buffer 基址,
+从当前运行的 trace 表取 code_start,再在其 exit stub 区下断点;不能靠静态地址或 +80 残留。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。本轮到此收束。
+
+
+## 67. 锚定 JIT buffer 后反汇编：exit stub 设 a0=1 且不写 EG（2026-12-05）
+
+用户继续收敛。按 §58/§66 要求先锚定本轮 JIT buffer 基址,再反汇编。只读,不碰源码。
+
+**锚定结果(崩溃停止点读 zend_jit_traces@0x7ffff71f2b40)**:
+```
+traces[0]: id=3, code_start=0 (未编译)
+traces[1]: id=1, root=1, code_start=0x7fffe0001130, code_size=444, exit_count=2, child_count=1
+traces[2]: id=2, root=1, parent=1, code_start=0x7fffe00012f0, code_size=344, exit_count=1
+```
+(注意:§66 里被误当 handler 的 0x7fffd88d90d0 正是 traces[1].opline,再次印证那是 opline。)
+
+**root trace (0x1130) 结构**:
+- guard 出口跳 `0x7fffe0001080 / 0x7fffe0001084`(exit group 表,一串 `bl 0x1100`)
+- 0x1100 dispatcher:从 ra 算 exit index, `jr $s7` 到 exit handler 表基 `0x7fffe0000660`
+- trace 自身 leave 路径(0x1254-0x1278):写 `EG(current_execute_data)=prev`、推进 opline、
+  `li.d $a0, 2` 后 epilogue `ret` → 返回 **LEAVE(2)**
+
+**exit handler 表(0x660 起)关键发现**:
+- 大段寄存器保存/恢复
+- `0x7fffe0000804: move $a0,$zero; 0x808: li.w $a0,0`
+- `0x80c: bne $s6,$zero,0x850`(异常分支)
+- **`0x7fffe0000810: li.d $a0, 1`** ← 主动设 ENTER(1)
+- 随后只恢复 callee-saved 寄存器并 `ret`,**全程没有写 EG(current_execute_data)**
+
+**机制闭合(代码级)**:
+- 存在两条回到 execute_ex+80 的路径:
+  1. trace leave 路径 → a0=2(LEAVE),且 EG 已更新为 prev
+  2. exit stub 路径 → a0=1(ENTER),**EG 不被修改**
+- §48:leave 写 EG=internal(0x...4160)后没有 a0=-1 退出
+- §64:最后一次 +80 是 a0=1、EG=internal、s0=closure
+- 组合 = **exit stub 返回 ENTER(1) 消费了一个残留的 EG=internal** →
+  execute_ex +88 从 EG 重载 internal 帧 → opline=0 → +72 解引用崩溃
+
+**与 §47 的一致性**:§47 曾在另一次运行逐点跟踪过 E1(exit stub,a0=4)→E2(dispatcher)→
+E3(+80 a0=1,EG=Cn),当时 EG=Cn 故不崩。本轮 EG=internal 故崩。两者是同一机制,
+差别只在 EG 当时指向哪个帧。
+
+**诚实边界**:本轮仍未在崩溃那一次直接捕获到 handler 地址(§66 的 GDB 内部断点限制)。
+但 §47 的直接逐点跟踪 + 本轮反汇编出的 `li.d $a0,1`(无 EG 写) + §64 的 EG≠s0 冻结,
+三者构成一致的代码级链条。最终 handler 的直接捕获仍列为未完成的取数。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。本轮到此收束。
+
+## 68. 阶段 A：立即数回退路径（2026-12-06）
+
+改了什么：新增 loong_may_encode_addsub_imm / loong_may_encode_sub_imm /
+loong_may_encode_logic_imm 三个权威谓词并接入 RA 的 tmp_regs 分配；IR_SUB/IR_SUB_OV
+改用 sub 专用谓词覆盖 val=-2048；宏内 IR_ASSERT 仅作 debug 兜底。
+
+观测对象：RA 对 IR_ADD/ADD_OV/SUB/SUB_OV/AND/OR/XOR 常量操作数的寄存器分配，
+以及边界用例在 debug/NDEBUG 两种构建下的结果。
+
+验证证据：
+- A1 make -j 成功，0 error，无新增告警。
+- A2 debug build（assert 生效）：14393 / 12345 / 14393(0x3839)，无断言失败。
+- A3 -DNDEBUG 重编译：14393 / 12345 / 14393，与 A2 一致。
+- A4 ir_dump（IR_SRC|IR_AFTER_REGS）：c_33=-2048、c_35=65535 各自分配到
+  独立寄存器 R3(d_6)[%r5]、R17(d_77)[%r6]，确认回退路径生效。
+- A5 iso 100/100、br1 10/10、bit 5/5、诊断残留 0。
+
+未覆盖项：移位立即数（shift 来自 IR_LOG2/小常量，未构造越界用例）；
+AArch64 命名的其余谓词（aarch64_may_use_b 等）留待阶段 D 处理。
+
+提交：ir_loongarch64.dasc bbb2a59 / ir_emit_loongarch64.h 089a69f，
+commit message 含 [verified: A1-A5]。
+
+## 69. 阶段 B：32 位 IR 按符号性统一表示（2026-12-06）
+
+改了什么：确立 IR_I32=符号扩展 / IR_U32=零扩展规范；算术 .w 结果本就符号扩展，
+I32 不再 bstrpick，U32 才追加 bstrpick.d 31,0；位运算删除无条件 bstrpick；
+移位立即数按符号性分派，U32 禁用 sra.w；IR_MOD 的 msub 用 mul+sub 实现
+（DynASM loongarch64 无整数 msub 编码）。
+
+观测对象：算术/位运算/移位/取模宏的符号分派与归一化，test32 的 JIT on/off 哈希，
+基线回归。
+
+验证证据：B1 add.w/bstrpick.d/sra.w/slli.w 与 GNU as 逐字节一致，msub.w 不支持
+故对拍 mul.w+sub.w 一致；B2 test32 md5=8db549804edb99c708f7b6750cd311de 一致；
+B3 静态分派确认 47 处 IR_IS_TYPE_SIGNED、ADD/SUB/MUL 仅 U32 路径含 bstrpick、
+OR/AND/XOR 无 bstrpick；B4 iso 100/100、br1 10/10、bit 5/5、0 诊断残留。
+
+未覆盖项（B6 全量 size==4 审计表）：
+| op | 现状 | 合规 | 处理 |
+|---|---|---|---|
+| NOT(bitwise) | xor -1，无 size==4 分派 | 否 | TODO |
+| NEG | sub.d r0,x，无 .w | 否 | TODO |
+| ABS | srai.d 63 + xor + sub，无 .w | 否 | TODO |
+| CTLZ/CTZ | clz.d + 调整，部分 size==1/2 特判 | 部分 | TODO |
+| POPCNT | 未见独立发射点 | 未确认 | TODO |
+| BSWAP | 仅约束表出现 | 未确认 | TODO |
+| TEST | 未见独立发射点 | 未确认 | TODO |
+| CONV(I32<->I64) | 未见显式 ext/trunc 发射 | 未确认 | TODO |
+| 比较 | slt/sltu 按 IR_IS_TYPE_SIGNED，表示已一致 | 是 | 无需归一化 |
+
+当前 workload 的 IR dump 中 I32/U32 计数为 0，上述 size==4 路径均为潜伏路径。
+
+提交：dasc 70a9c48 / 头 437bebd，[verified: B1-B4]。
+
+## 70. 阶段 C/D：测试有效性与命名清理（2026-12-06）
+
+阶段 C：test32.php oracle 改为 md5(serialize($r))，值集含 7 个边界值、12 类运算、
+移位边界 <<31/<<32/>>31/>>63；新增 run32.sh 比对 JIT on/off 哈希。
+门禁 C1 JIT_ON=JIT_OFF=194e7df53409fe529361191a9b237649；C2 arrayMap 的 ir_dump
+中 uint32_t/int32_t 共 27 处，证实 I32/U32 路径存在，但 test32 自身 IR dump
+中 I32/U32 计数为 0，报告标注「test32 未覆盖 32 位 IR」；C3 基线 fail=0。
+提交：tools/test32.php 1d43f31 / tools/run32.sh 334962e。
+
+阶段 D：B_IMM (1<<27)→(1<<17)；aarch64_may_use_b→ir_may_use_direct_branch；
+删除 #if 0 的 aarch64_may_use_adr/adrp。门禁 D1 全文件 aarch64_may_use_* 计数 0；
+D2 b/bl 发射点 15 处全部指向本地 label，运行期外来地址走 jirl（36 处）。
+基线 iso fail=0、br1 10/10、bit 5/5、0 诊断残留。
+提交：dasc 6047d2a / 头 d42d379。
+
+最终剩余 TODO（实测事实，非推测）：
+- 32 位有符号比较、CLZ/CTZ/POPCNT/BSWAP/TEST/CONV/NEG/ABS 等 size==4 路径
+  未逐项审计，当前 workload IR dump 中 I32/U32 仅来自 arrayMap 内部字段，
+  未覆盖 PHP 层 32 位算术。
+- repro-bit.php JIT on r=9966 / off r=121239200 的布局敏感错误仍未定位（既有问题）。
+- arrayMap 回调崩溃 8/8、ovf 100 倍偏差仍既有未修。
