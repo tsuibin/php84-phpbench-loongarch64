@@ -2451,3 +2451,37 @@ JIT dispatch 时 closure 帧 `type_info = 0x2420000`，
 不再主张共享缺陷。upstream-help-request.md §8 需按用户给的表述改写。
 
 **状态**：不修复、不重建、不提交 issue。源码干净 bit 5/5。
+
+
+## 44. 观测A 执行结果（JIT 侧断点受限，诚实记录）
+
+按用户建议先做 A（JIT 侧 bl/返回点断点），但遇到环境限制：
+
+**观测A 尝试**：
+1. 在 JIT handler dispatch(+76, t0=0x7fffe0001130)后设断 0x7fffe00002bc(bne s6 分流点)
+   → 普通 breakpoint "Cannot access memory"（JIT buffer RX 页，写 int3 失败）
+2. 改 hbreak(硬件断点)→ 设置成功("Hardware assisted breakpoint")，但 continue 后
+   **断点从未命中，直接 SIGSEGV**
+3. 同样 hbreak 在 0x1210(beqz TOP 检查)→ 也未命中，直接崩溃
+4. 多次确认：崩溃时 pc=execute_ex+72、t0=0、s0=internal 帧、ra=execute_ex+80
+
+**关键含义（诚实）**：
+硬件断点设在我一直分析的 JIT trace(0x7fffe0001130)的 0x1210/0x2bc 都从未命中，
+但崩溃发生。这说明**崩溃轮实际执行的不是这条 trace 的这段路径**——
+之前的 t0=0x7fffe0001130 是某次 dispatch，但崩溃前的最后 handler 可能不同
+（可能是另一条 JIT trace、或 side trace、或 func_trace_helper 走的路径）。
+
+**用户要的三个数无法取得**：bl 命中次数、返回时 a0、分流时 s6 —— 因为断点无法在
+崩溃轮命中。这是 gdb 在此环境对 JIT buffer 的限制（RX 页 + 硬件断点在 JIT code 上不触发）。
+
+**当前可靠事实（不依赖这些断点）**：
+- 掩码正确(0x89e0000)、运行时 TOP 位真(type_info=0x2420000)
+- 慢路径代码与目标 helper 存在(nested/top)
+- 崩溃时 s0=internal 帧、opline=0、t0=0
+- 全程 +80 日志：崩溃前 a0=1 ×7 + EG=internal
+
+**结论**：用户判读表的四格都无法用现有观测确认——因为"进没进 helper"这个关键观测
+在此环境取不到。§8 保持"work in progress / 不提交"。不写"共享缺陷"。
+
+**下一步若继续**：需换观测手段（如 CET/单步从 execute_ex+76 逐条跟踪崩溃前最后一次
+dispatch 的实际 handler），或接受当前定性停在此处。不修复、不重建、不提 issue。
