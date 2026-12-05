@@ -60,3 +60,34 @@
 
 - 增量编译通过（未 `make clean`），无新增 `-Wundef` / `-Wimplicit` 告警。
 - 10 个 iso workload 各 10/10、br1 10/10、bit 5/5，无回退。
+
+## DynASM veneer / thunk 残留函数处置（2026-12-06）
+
+### 选择：方案 A —— 删除
+
+`ir_loongarch64.dasc` 末尾四个 AArch64 专用函数 `ir_add_veneer` / `ir_needs_thunk` /
+`ir_emit_thunk` / `ir_fix_thunk` 已删除（用户列出三个，第四个 `ir_fix_thunk` 同为 AArch64
+MOVZ/MOVK/BR 实现，一并删除）。`ir_emit.c` 的 LoongArch 分支从未定义 `DASM_ADD_VENEER`，
+这四个函数无调用者，是死代码。`ir_emit.c.patch` 已加注「龙架构不使用 DynASM veneer」。
+
+### dasm 超距行为实测（非推测）
+
+构造 `.dasc`：`b >1` 后跟 N 条 `addi.d`（每条 4 字节），标签在末尾；用
+`minilua dynasm.lua` 生成头，再用 C 程序调用 `dasm_link` / `dasm_encode`，
+`objdump -D -b binary -m loongarch64` 反汇编首条指令：
+
+| 间隔 | DASM_CHECKS | link rc | 首条指令 | 目标 |
+|---|---|---|---|---|
+| 160 KB | 开/关 | 0 | `52710400 b` | 160004（正确） |
+| 2.4 MB | 开/关 | 0 | `509f0409 b` | 2400004（正确） |
+| 8.8 MB | 开 | 0 | `52470421 b` | 8800004（正确） |
+
+结论：LoongArch `b/bl` 不是 simm16<<2（±128KB）。`dasm_loongarch64.h` 的
+`e = 16 + ((ins>>12)&15)` 对 B/BL 得到 26 位范围（±128MB），
+`dasm_link` 在 DASM_CHECKS 下做范围断言，实测 8.8MB 内无静默截断、无报错。
+140MB 测试因测试程序自身内存问题 core dump，未作为结论依据；
+但 JIT buffer 上限 128MB，实际 trace 不可能超过该范围。
+
+### 验收
+
+删除后增量编译通过、无 unused-function 告警；10 workload 10/10、br1 10/10、bit 5/5。
