@@ -91,3 +91,40 @@ MOVZ/MOVK/BR 实现，一并删除）。`ir_emit.c` 的 LoongArch 分支从未�
 ### 验收
 
 删除后增量编译通过、无 unused-function 告警；10 workload 10/10、br1 10/10、bit 5/5。
+
+## 32 位 IR 运算规范（2026-12-06）
+
+### 基线（task 1，未改代码时）
+`~/php84/test32.php` 覆盖 0x7fffffff / 0x80000000 / 0xffffffff / 0x100000000 / -1
+五值与 + - * & | ^ << >> 有符号/无符号比较共 275 项；JIT on/off 输出一致
+（`sum=1.6602069740158E+20 n=275`）。IR dump（opcache.jit_debug=1<<24）中
+`I32` 出现 0 次——PHP 层 zend_long 是 64 位，这些运算实际走 IR_I64。
+静态调用点表（改前）：`add.d`×5、`sub.d`×5、`mul.d`×2、`or/and/xor`×2，
+`ASM_REG_REG_REG_OP` 的 if/else 两分支完全相同，32 位类型会发 64 位助记符。
+
+### 选定规范：A（对齐 AArch64，零扩展）
+- 32 位 IR 运算使用 `.w`，结果用 `bstrpick.d rd, rd, 31, 0` 显式零扩展到 GRLEN
+  （等价 AArch64 w 运算的零扩展语义）。
+- 32 位 load 用 `ld.wu`（无符号）/ `ld.w`（有符号），与算术零扩展规范一致。
+- 32 位比较必须在零扩展后的值上进行；这一点尚未逐 op 改造（见 TODO）。
+- 理由：上游 IR 的 32 位语义建立在 AArch64 w 寄存器零扩展之上；LoongArch `.w`
+  是符号扩展，若直接使用会与 load/比较双向不一致。选 A 可只改算术发射点，
+  不触动已验证的 load 路径，风险最低。
+
+### 实现
+将 `ASM_REG_REG_REG_OP` 按语义拆为 ASM_ADD_REG / ASM_SUB_REG / ASM_MUL_REG /
+ASM_OR_REG / ASM_AND_REG / ASM_XOR_REG；每个宏按 `ir_type_size[type]` 分派：
+8 字节发 `.d`，4 字节发 `.w` + `bstrpick.d` 零扩展。全部 18 处调用点按语义替换。
+`ASM_REG_REG_REG_OP` 已从 dasc 与生成头中消失（grep=0）。
+
+### 验收
+- test32.php JIT on == off（275 项逐项一致，含 0x80000000 参与的无符号比较）
+- 生成头含 add.w/sub.w/mul.w/bstrpick.d 与新宏，dasm_put 数 548（无断崖）
+- 增量编译通过；10 workload 10/10、br1 10/10、bit 5/5
+
+### 未覆盖 IR op（TODO，不许默认沿用）
+- 32 位有符号比较：LoongArch `slt` 按 64 位有符号比较，零扩展后的 I32 会被当作正数；
+  需先对低 32 位做符号扩展或改用专用 32 位比较序列。
+- IR_SHR / IR_SAR / IR_SHL 的 32 位路径（dasc 中部分用 bstrpick/bstrins，未逐项审计）。
+- IR_MIN/IR_MAX/IR_NEG/IR_ABS 的 32 位变体。
+- 上述 IR op 在现有 workload 的 IR dump 中均未出现（I32 计数 0），属潜伏路径。
