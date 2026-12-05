@@ -2871,3 +2871,25 @@ side trace 执行时按错误帧分派 → opline=0 崩溃。
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
 链条已到"ir_patch 改 exit 目标 + 上下文不匹配"这一层,证据来自 GDB 实测 from/to。
+
+
+## 56. §55 推断纠正：side trace 根本没执行（2026-12-04）
+
+用户继续。按 §44 方法论先确认 side trace 是否真的执行。
+
+**GDB 实测**:
+- ir_patch 后 hbreak 在 side trace 入口 0x7fffe00012f0 → **从未命中,直接崩溃**
+- patch 后反汇编 0x1084(exit group 表)→ 未变(bl 0x1100 跳板还在)
+- 崩溃时 pc=execute_ex+72、s0=internal 帧
+
+**纠正**:§55"side trace 按错误帧分派"推断**作废**——side trace 根本没执行。
+ir_patch(from=0x1084→to=0x12f0)改的是父 trace 代码里"加载 exit 地址 0x1084"的立即数,
+使其改指向 side trace 0x12f0;但崩溃发生在 execute_ex 的普通 dispatch(+72),
+不是 side trace 内部。
+
+**当前最可靠状态**:崩溃时 execute_ex 的 ex(s0)=internal 帧、opline=0,
+而 patch 后的重入路径没有走到 side trace。链文件 §47–§55 的多轮推断都要按"side trace 未执行"
+重新审视——这再次印证 §44 方法论:先确认 PC 真的经过,再谈语义。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+已连续多轮取证,按停止规则本轮收束。
