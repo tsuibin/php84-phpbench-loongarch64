@@ -2946,3 +2946,31 @@ backtrace: execute_ex+72 ← zend_call_function:1026 ← zif_array_map
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
 这轮净收获:§45 的 ASLR 否证作废——JIT buffer 基址确实漂移,必须每轮锚定。
+
+
+## 59. 冻结证据：call 正确、ex 被 EG 覆盖（2026-12-04，最清晰一手证据）
+
+用户继续。只读 core 冻结的 C 层栈帧/全局(不碰任何 JIT 地址、不依赖断点)。
+
+**冻结状态(core 808808)**:
+```
+zend_call_function:1026 传的 call = 0x...4120
+  → func type=2 (user closure), opline=0x7fffd28d8ca0 (有效)   ← 正确!
+崩溃时 execute_ex:
+  ex(execute_data) = 0x...40b0 → func type=1 (internal), opline=0x0  ← 错误!
+  EG(current_execute_data) = 0x...40b0 (与 ex 相同)
+  s0 = 0x...40b0, a0 = 0, t0 = 0
+```
+
+**结论(冻结一手证据,不依赖任何推断)**:
+execute_ex 入口收到的是**正确的 user closure 帧 Cn(0x...4120)**,但执行过程中 ex
+被替换成 internal 帧(0x...40b0),且 EG 也指向它。这正是 `execute_ex+88:
+ld.d $s0,$s1,488`(从 EG 重载 ex)的结果——**execute_ex 内部从 EG 重载了 internal call 帧,
+覆盖了入口的 Cn**,随后 +64 取 opline=0 → +72 解引用 NULL 崩溃。
+
+**根因收敛到一点**:为什么 execute_ex 在 callback 帧 Cn 的执行中会走到 +88 从 EG 重载?
++88 只在 a0>0(ENTER=1/LEAVE=2)时走。即某次 handler 返回了 ENTER/LEAVE,
+而此时 EG 已是 internal 帧 → 重载错误帧。至于哪个 handler、为什么 EG 此时是 internal,
+前面多轮推断均被推翻,但**"ex 被 EG 覆盖成 internal 帧"这个事实本身是冻结证据,确定无疑**。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
