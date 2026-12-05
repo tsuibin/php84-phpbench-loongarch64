@@ -2647,3 +2647,34 @@ execute_ex 当作继续 user loop 的信号"。需要确认是哪次重入把 EG
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
 这是"哪次重入改写 EG"的答案:第 910 次(leave+1652),但它与状态码错位。
+
+
+## 49. 最后一条 dispatch 的 handler 配对（2026-12-04）
+
+用户"继续收敛"。按 §44 方法论,在崩溃前记录"dispatch t0 → +80 a0"配对(不是崩溃后残留)。
+
+**配对日志(最后)**:
+```
+D t0=0x7ffff713e0f0(func_trace_helper) s0=Cn → R a0=-1 EG=internal   ← EXIT!
+D t0=0x7fffe0001130(JIT trace) s0=Cn         → (崩溃,无 R)
+```
+
+**关键**:最后两次 dispatch:
+1. func_trace_helper 返回 **a0=-1 (ZEND_VM_RETURN)**,EG=internal —— 这是正常的 callback 退出(函数尾声)
+2. 但紧接着又 dispatch 到 JIT trace(0x1130),这次执行后崩溃
+
+**异常本质**:func_trace_helper 已经返回 -1(EXIT)、EG 已恢复 internal,但**VM 没有真正退出,
+又进了一次 JIT trace dispatch**。这次 trace 的 exit stub 返回 ENTER(1),而 EG 已是 internal
+→ +88 重载 internal 帧 → opline=0 崩溃。
+
+**逐点跟踪最后一条 0x1130 trace(§44 方法论)**:
+```
+F1 @0x1184: a0=1, EG=Cn(注意:此时 EG 仍 Cn,说明上一条 EXIT 后 EG 又被 init 恢复过)
+F2 @0x1194: a0=4(type byte), s7=0(不溢出)
+F3 @0x11d4: a0=4, t8=0x1084(exit group)
+DISP @0x1120: s7=0x660(exit stub handler)
+```
+exit stub 0x660 是通用 register-save stub(保存 FPR/GPR),后续调用 C deopt handler 的路径
+未在本次取数中完整跟踪(反汇编只覆盖 70 条保存指令)。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
