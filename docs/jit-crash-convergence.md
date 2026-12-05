@@ -2453,7 +2453,21 @@ JIT dispatch 时 closure 帧 `type_info = 0x2420000`，
 **状态**：不修复、不重建、不提交 issue。源码干净 bit 5/5。
 
 
-## 44. 观测A 执行结果（JIT 侧断点受限，诚实记录）
+## 44. 方法论收束 + 观测A（JIT 侧断点受限，诚实记录）
+
+> **本节最重要的话**：前 30 多节的弯路，本质都是同一个错误——**把一次观测当成普遍事实**。
+> 下面三条方法论比 bug 本身更有复用价值，任何后续 JIT 调试先读这三条。
+
+### 方法论三条（固化，复用价值高于本 bug）
+
+1. **静态反汇编的一段代码 ≠ 运行时走它。** 任何基于反汇编的结论，必须先逐点确认 PC
+   真的经过，再谈语义。§39/§42/§43 的作废都是因为把"存在的代码"当成了"执行的代码"
+   （0x1204 的 TOP 检查存在但从未执行）。
+2. **在 RX 的 JIT 页上设断点此环境不可靠。** 软件断点写不进（"Cannot access memory"），
+   hbreak 批量设会静默失效（continue 时 gdb 重插断点失败）。可行做法：**逐个 hbreak、
+   断完即删**（§45 靠这个成功逐点跟踪），或者干脆只在 C 侧（execute_ex 的符号偏移）落点。
+3. **每轮结论要标注"观测对象"。** 是 trace 入口、某条 exit、还是 C 侧分发点？
+   §27–§45 的反复，多数源于观测对象在不同轮次间被悄悄换掉而没声明。
 
 按用户建议先做 A（JIT 侧 bl/返回点断点），但遇到环境限制：
 
@@ -2465,11 +2479,10 @@ JIT dispatch 时 closure 帧 `type_info = 0x2420000`，
 3. 同样 hbreak 在 0x1210(beqz TOP 检查)→ 也未命中，直接崩溃
 4. 多次确认：崩溃时 pc=execute_ex+72、t0=0、s0=internal 帧、ra=execute_ex+80
 
-**关键含义（诚实）**：
-硬件断点设在我一直分析的 JIT trace(0x7fffe0001130)的 0x1210/0x2bc 都从未命中，
-但崩溃发生。这说明**崩溃轮实际执行的不是这条 trace 的这段路径**——
-之前的 t0=0x7fffe0001130 是某次 dispatch，但崩溃前的最后 handler 可能不同
-（可能是另一条 JIT trace、或 side trace、或 func_trace_helper 走的路径）。
+**关键含义（§45 已进一步澄清）**：
+硬件断点在 0x1210/0x2bc 从未命中。最初猜是"ASLR 基址变化/走了别的 trace"——
+**§45 实测否证**：基址稳定(0x7fffe0001130 每轮相同)，真因是这条 trace 在 0x11c4
+(MUL overflow 检查)就 exit 了，0x1204 的 TOP 检查根本没执行。见 §45。
 
 **用户要的三个数无法取得**：bl 命中次数、返回时 a0、分流时 s6 —— 因为断点无法在
 崩溃轮命中。这是 gdb 在此环境对 JIT buffer 的限制（RX 页 + 硬件断点在 JIT code 上不触发）。
@@ -2527,3 +2540,49 @@ MUL 处就 exit 了,根本没进 leave helper。崩溃是**多次 deopt 重入�
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 保持 work in progress。
 方法论教训:JIT 调试必须先逐点确认"实际执行路径",静态反汇编的一段代码不等于运行时走它。
+
+## 46. 收束：作废清单、保留结论、下一阶段线索（2026-12-04）
+
+用户决定**停在此处**（第 2 轮已拿到确定发现，再往下属新一轮取证，不符合停止规则）。
+§8 维持 work in progress / 不提 issue——连"是不是共享缺陷"的前提（leave 段被执行）都不成立。
+
+### 46.1 作废清单（明确写出，避免下一个人沿用）
+
+| 章节 | 原结论 | 现状态 |
+|---|---|---|
+| §39 | IR `RETURN_INT=2`、机器码 `li.d a0,2` 即崩溃路径 | **作废**：该 RETURN 未执行（trace 在 0x11c4 exit） |
+| §42 | leave 段与上游一致 → 共享语义缺陷 | **论据作废**：未执行到 leave 段 |
+| §43 | 校验清单四格判读 | **作废**：四格都假设"进了 leave/helper" |
+| §41/§44 | "内联 leave 提前写 EG / 状态码未更新" 推断 | **作废**：崩溃路径没执行内联 leave |
+| §38.1 | ENTER 来自 trace handler 返回 1（P1 @0x1184 实测） | **保留** |
+| §25–§35 | 8 次 trace exit → deopt 重入 → internal 帧分派 | **保留**，且 §45 重新确认为主路径 |
+
+### 46.2 经过多轮验证仍可靠的基线事实
+
+- JIT buffer 基址稳定（0x7fffe0001130，非 ASLR）
+- 掩码正确（0x89e0000）、运行时 TOP 位真（type_info=0x2420000）
+- 崩溃时 s0=internal 帧、opline=0、t0=0、pc=execute_ex+72
+- 全程 +80 日志：崩溃前 a0=1 ×7 + EG=internal
+- 每次 callback = 独立 execute_ex(Cn)，128 entry / 127 ret（最后无 ret）
+- 该 trace 对 $x∈[1,2,3] 不溢出 → 0x11c4 bnez 不跳 → 0x11d4 exit
+
+### 46.3 下一阶段唯一线索（不展开，留给下次开工）
+
+崩溃路径既然回到"trace 在 MUL 处 exit"，关键就是 `0x11c8 / 0x11d4` 的 `jr $t8`：
+
+- `$t8` 指向的 exit stub，是 **plain exit**（只存 trace 状态、返回 ENTER 让 VM 跑下一条 opcode），
+  还是 **leave exit**（会写 `EG=prev`）？
+- 如果某个 exit stub 同时做了"写 EG"和"返回 1"两件事，那就是**出口状态码与其副作用不匹配**
+  ——比"内联 leave 没更新状态码"更贴合现在的观测。
+
+下次开工只需一步：在最后一次 exit 处读 `$t8` 目标、反汇编那个 stub、看它写不写 EG、
+往 `$a0` 放什么。这属于新一轮取证，现在不做。
+
+### 46.4 状态
+
+- 源码树：9 处已确认修复、无插桩、可编译、JIT off 正常、10 workload + br1 全绿
+- 基线快照：`~/jit-baseline-20261204/`
+- 报告：`jit-crash-convergence.md`（§1–§46）、`jit-status-summary.md`、
+  `phpbench-full-comparison-report.md`、`upstream-help-request.md`（§8 为 work in progress）
+- **不修复、不重建、不提 issue**；callback 崩溃保留为独立未修项，证据链与作废清单完整
+- 下一阶段从 `jit-status-summary.md` 接，先读 §44 三条方法论
