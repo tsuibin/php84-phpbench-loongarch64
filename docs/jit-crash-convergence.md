@@ -2706,3 +2706,32 @@ exit stub 0x660 是通用 register-save stub(保存 FPR/GPR),后续调用 C deop
 所以 a0 没被设成 -1,保持了 EXIT stub 的 ENTER(1)。这需要下一步验证 inline leave 的返回路径。
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+
+
+## 51. 又一次坐标纠正：watchpoint PC 报告有偏移（2026-12-04）
+
+按 §44 方法论核对坐标,发现前几轮一个基础错误:
+
+- gdb watchpoint 报告 EG 写入 pc=0x12048e604(+1652),但 **+1652 实际是
+  zend_execute.c:4065 的 `i_free_compiled_variables`(cv=EX_VAR_NUM(0))**,不是 EG 写入
+- 真正的 EG 写入是 **+1648: `st.d $t2,$t1,488`**($t1=EG 基址,+488=current_execute_data,
+  对应 zend_vm_execute.h:1212 `EG(current_execute_data)=EX(prev)`)
+- **gdb watchpoint 报告的 PC 比真实写入指令晚 1 条**(LoongArch watchpoint 的报告偏移)
+
+**影响**:§50 基于"+1652 是 inline leave 不设状态码"的推断作废——它只是 PC 报告偏移,
++1648 是正常的 EG 写入,之后走 ZEND_VM_RETURN()=return -1(与 lvstatus 128 次 a0=-1 一致)。
+
+**回到可靠事实**:
+- 每次 a0=-1 都配对 EPILOGUE(127:127),leave 每次正确返回 -1
+- EG 写入是正常的 leave 恢复 prev
+- 崩溃那次 +80 的 a0=1 来自另一次 handler(exit stub ENTER),不是 leave
+- 8 次 RELOAD(a0=1):前 7 次 EG=Cn,第 8 次 EG=internal
+
+**矛盾仍在**:8 次 ENTER 都在同一次 execute_ex(Cn) 内(EG=Cn),第 8 次前 EG 变 internal
+(经正常的 leave +1648),但那次 leave 的 -1 没有到达 +80(否则会 EPILOGUE),
+而是 exit stub 的 ENTER(1) 到达了。这需要确认"leave 的 -1 与 exit stub 的 1 是否是同一次
+handler 返回的两条路径"——gdb 在此环境的 PC 报告偏移和 inline 展开使这个观测不可靠。
+
+**停止**:已到取证极限(方法本身受 gdb/LoongArch watchpoint 报告偏移限制)。
+按 §44 方法论,不再基于不可靠坐标下结论。§8 维持 work in progress,不提 issue。
+不修复、不重建。源码干净 bit 5/5。
