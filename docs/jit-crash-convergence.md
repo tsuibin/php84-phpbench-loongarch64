@@ -2924,3 +2924,25 @@ backtrace: execute_ex+72 ← zend_call_function:1026 ← zif_array_map
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
 多轮取证反复证明推断易错;本节的 core 全局状态是最可靠的一手证据。
+
+
+## 58. 又一个基础纠正：JIT buffer 基址确实每次不同（2026-12-04）
+
+用户继续。读 core 冻结的 trace 表(可靠):
+- `zend_jit_traces[1].code_start = 0x7fffda001130`(已编译 closure trace)
+- 而我这几轮 GDB 断点用的地址是 `0x7fffe0001130`
+
+**两者不同!** 之前 §45 断言"JIT buffer 基址稳定(0x7fffe0001130),ASLR 否证"——
+**这个结论错了**。基址确实随进程变化,我之所以每轮看到 0x7fffe0001130,是因为
+同一批测试配置下恰好落在同一地址(可能是 ASLR 的对齐/池化),但不同 core/配置下不同。
+
+**影响**:多轮基于硬编码 JIT 地址的 hbreak(0x1130/0x11c8/0x11d4 等)之所以有时命中有时不命中,
+一部分原因是基址漂移。§44 方法论第 3 条"标注观测对象"应再加一条:**每轮先锚定当前 JIT buffer 基址**。
+
+**冻结 trace 表状态(core 808808)**:
+- zend_jit_trace_num=3, traces[0].id=3 但 code_start=0(未完成编译)
+- traces[1].id=1, code_start=0x7fffda001130, exit_count=2, child_count=1
+- 与 jit_debug 显示的 TRACE1 compiled + TRACE2 compiled 对应
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+这轮净收获:§45 的 ASLR 否证作废——JIT buffer 基址确实漂移,必须每轮锚定。
