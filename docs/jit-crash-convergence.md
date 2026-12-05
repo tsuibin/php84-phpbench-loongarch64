@@ -2974,3 +2974,27 @@ ld.d $s0,$s1,488`(从 EG 重载 ex)的结果——**execute_ex 内部从 EG 重�
 前面多轮推断均被推翻,但**"ex 被 EG 覆盖成 internal 帧"这个事实本身是冻结证据,确定无疑**。
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+
+
+## 60. 静态确认：EG=internal 是正常 leave 结果（2026-12-04）
+
+用户继续。从 core 冻结数据静态确认帧关系(不依赖断点):
+```
+Cn(0x...4120)->prev = 0x...40b0   ← internal 帧
+崩溃时 ex = EG = 0x...40b0         ← 正是 Cn->prev
+```
+
+**结论**:leave 恢复 `EG = EX(prev) = Cn->prev = internal 帧` 是**完全正常**的 VM 语义。
+问题不在"EG 为何是 internal"(它是正常的),而在:
+
+**closure leave 完成后,execute_ex(Cn) 本应走函数尾声退出,但它的 ex 被 +88 reload 成 prev(internal 帧)。
++88 只在 a0>0(ENTER/LEAVE)时走——即 leave 之后又有一个 ENTER/LEAVE 状态码到达 +80,
+让 execute_ex 误以为要重载新帧继续,而不是退出。**
+
+这与 §52 计数矛盾(LR=128 但 NEG/EPI=127)完全一致:最后那次 leave 的 -1 应该导致退出,
+但 -1 没到达/被覆盖,反而是 ENTER 让循环继续。
+
+**根因锁定到最后一点(静态+冻结证据)**:leave 的 RETURN(-1) 与随后的 ENTER(1) 状态码错位——
+-1 应退出 execute_ex(Cn),但 ENTER 让它 reload prev → internal 帧 → opline=0 崩。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
