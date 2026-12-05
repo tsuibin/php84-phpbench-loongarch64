@@ -2844,3 +2844,30 @@ VM 的执行上下文没有被正确重建。不是状态码生成问题(已全�
 的问题。仍未定位具体是哪一步丢失了上下文。
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+
+
+## 55. 编译后重入的最后机制：ir_patch patch exit 表（2026-12-04）
+
+用户继续追编译后重入。找到 side trace 编译成功后的链接机制:
+
+**zend_jit_link_side_trace → ir_patch**:
+- `link_side_trace` 用 `ir_patch(code, size, jmp_table, from=zend_jit_trace_get_exit_addr(exit_num), to=handler)`
+- LoongArch 的 `ir_patch_code`(ir_patch.c:249)扫描 lu12i.w/ori/lu32i.d/lu52i.d+jirl 序列并原地改写地址
+
+**GDB 实测(全运行只 1 次 ir_patch)**:
+```
+IRPATCH from=0x7fffe0001084 → to=0x7fffe00012f0
+```
+- from=0x1084 正是父 trace 的 **exit group 表地址**(§53 的 exit stub 表)
+- to=0x12f0 是新编译的 side trace
+- 即:**side trace 编译时,把父 trace 的 exit 1 跳转 patch 成指向 side trace**
+
+**这就是"编译后重入"的机制**:patch 后,父 trace 的 exit 1 不再走通用 exit stub(返回 ENTER 让 VM
+跑下一条 opcode),而是**直接跳到 side trace 0x12f0**。
+
+**与崩溃的关系(推断,未实证此轮)**:patch 发生时 closure 的 EG=internal 帧(因 trace recording
+中模拟 leave 已恢复 prev)。side trace 入口期望的上下文(EG=Cn)与实际(internal)不符 →
+side trace 执行时按错误帧分派 → opline=0 崩溃。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+链条已到"ir_patch 改 exit 目标 + 上下文不匹配"这一层,证据来自 GDB 实测 from/to。
