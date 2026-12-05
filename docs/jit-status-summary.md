@@ -1,6 +1,6 @@
 # Zend OPcache JIT LoongArch64 移植 — 阶段总结
 
-> 截至 2026-12-04。详细证据链见 `jit-crash-convergence.md`（§1–§34）。
+> 截至 2026-12-04。详细证据链见 `jit-crash-convergence.md`（§1–§46）。**先读 §44 三条方法论。**
 > 本文件是阶段快照，结论以专题报告为准。
 
 ## 1. 环境
@@ -41,22 +41,22 @@
 - guard_jcc/guard_overflow/xori（已修/已回退）
 - "a0 残留/状态码丢失"（**已证伪**：leave 返回 a0=-1 正常）
 
-**当前根因（§35–§38.1，已推进）**：
-- 每次 callback = 独立 execute_ex(Cn)，128 次 entry / 127 次 ret（最后一次无 ret = 崩溃）
-- 最后一次 execute_ex(Cn) 的第一个 opcode handler 就是 **JIT code**（0x7fffe0001130），
-  不是 C handler；JIT trace 内部设置 jit_trace_num、内联 closure leave（写 EG=prev、refcount 操作）
-- 7 次 `a0=1 (ENTER)` 且 `EG=Cn` 之间无 EG 写入 → **同一次 execute_ex(Cn) 内**逐 opcode
-  接续，每次 handler 返回 ENTER，VM 从 EG=Cn 重载继续
-- 第 7 次后：JIT 内联 leave 已写 EG=internal，但该路径返回状态码**仍是 1（ENTER）**，
-  没切换成"帧结束" → +88 从 EG=internal 重载 → opline=0 → +72 解引用 NULL 崩溃
+**当前定性（§45 最终，部分推翻 §35–§43）**：
+- 每次 callback = 独立 execute_ex(Cn)，128 entry / 127 ret（最后无 ret = 崩溃）
+- 崩溃路径：**JIT trace 在 MUL overflow 检查处 exit（0x11c4→0x11d4）→ deopt 回 VM
+  → 重入 → internal 帧分派 → opline=0 崩溃**。与 §25–§35 的 8 次 exit/deopt 重入一致
+- `$x∈[1,2,3]` 乘法不溢出 → trace 在 0x11c4 就 exit，**没执行 0x1204 的 TOP 检查、
+  没执行内联 leave**。§39/§42/§43 基于"TOP 检查/内联 leave"的分析对象错误（见 §46 作废清单）
+- 保留：ENTER 来自 trace handler 返回 1（§38.1 P1 实测）、JIT buffer 基址稳定（非 ASLR）
 
-**定性**：与 §16 同类——**状态码没跟着状态更新**。§16 修 return_int 常量写 $a0；
-这里是 JIT 处理 RETURN 并内联 leave 后，返回值没切换成帧结束。属 VM 状态码家族，
-但**不同生成点**。
+**已排除/作废**（详见 §46.1）：§39 RETURN_INT=2 即崩溃路径、§42 leave 段一致→共享语义、
+§43 四格判读、"内联 leave 提前写 EG" 推断 —— 均因崩溃路径没执行到 leave 段而作废。
+**不主张共享缺陷**：§8 维持 work in progress，不提 issue（连前提"leave 段被执行"都不成立）。
 
-**方法转向（用户 2026-12-04 指示）**：从 GDB 现场取证转向 **IR 与后端对照**。
-GDB 只能描述"谁写了 EG、第几次返回什么"，无法回答"为什么生成的是 1"——
-答案在 codegen 层（那条 ir_RETURN 的常量/寄存器）。
+**下一阶段唯一线索（§46.3，不展开）**：0x11c8/0x11d4 的 `jr $t8` exit stub
+是 plain exit（返回 ENTER 让 VM 跑下一条 opcode）还是 leave exit（写 EG=prev）？
+若某 exit stub 同时写 EG 并返回 1，即"出口状态码与副作用不匹配"。下次只需读 $t8 目标、
+反汇编 stub、看写不写 EG 及 $a0 放什么。
 
 ## 4. 修复草案与下一步（未应用）
 
@@ -98,24 +98,42 @@ GDB 只能描述"谁写了 EG、第几次返回什么"，无法回答"为什么�
 - 基线快照：`~/jit-baseline-20261204/`
 
 
-## 8. 收尾声明（2026-12-04）
+## 8. 收尾声明（2026-12-04，最终）
 
-用户决定：**到此收尾，不新增公共结构，不写具体补丁**。本状态作为下一阶段交接基线。
+用户决定：**停在此处，不新增公共结构，不写具体补丁，不提 issue**。本状态作为下一阶段交接基线。
+（此前 §8 的"2A 语义草案 / 窄未决点 H260"已随 §45 作废——崩溃路径根本没执行内联 leave。）
 
-2A 仅定义语义，不实施症状判断（不是"ENTER + internal EG 就退出"）。它要求当前执行层
-确由 zend_call_function 建立、入口 closure 已完成 leave、返回值已交付、本层不再拥有
-caller 执行权。现阶段**不新增公共 callback 标记**。
+### 8.1 方法论三条（最高复用价值，下次开工先读）
 
-**窄未决点**（保留，不影响收尾）：H251 已实际返回 zend_call_function，H260 又位于同一
-callback 栈层。需确认 H260 是"下一次 callback 执行中的 ENTER（EG 已被置 internal）"，
-还是"某次执行完成后未真正重新进入函数、在同一循环里接续"。这决定将来 2A 需要
-"完成标记"还是查 ENTER 产生者与 EG 设置顺序。
+1. **静态反汇编的一段代码 ≠ 运行时走它。** 任何基于反汇编的结论，必须先逐点确认 PC
+   真的经过，再谈语义。§39/§42/§43 作废都是因为把"存在的代码"当成"执行的代码"。
+2. **在 RX 的 JIT 页上设断点此环境不可靠。** 软件断点写不进，hbreak 批量设会静默失效；
+   可行做法是**逐个 hbreak、断完即删**，或只在 C 侧（execute_ex 符号偏移）落点。
+3. **每轮结论要标注"观测对象"**（trace 入口 / 某条 exit / C 侧分发点）。
+   §27–§45 的反复，多数源于观测对象在不同轮次间被悄悄换掉。
 
-重启 2A 实现前的落点查找顺序：
-1. 现有 execute_data 标志位是否已有"本帧完成/不继续 caller"状态；
-2. zend_call_function 能否用局部变量保存 callback 执行上下文（不扩展公共结构）；
-3. leave/return 路径是否已有结果交付/帧完成事件可局部处理；
-4. 以上都无法安全表达时，才评估新增结构字段并单独写变更说明。
+> 前 30 多节的弯路，本质都是同一个错误：**把一次观测当成普遍事实**。
 
-交付物状态：已修问题独立保留；callback 问题保留完整证据链 + 2A 语义草案；
-2B 标为"候选已挂起"；ovf 线独立调查；基线干净、不重建、不应用补丁。
+### 8.2 作废清单（详见 jit-crash-convergence.md §46.1）
+
+| 章节 | 原结论 | 现状态 |
+|---|---|---|
+| §39 | RETURN_INT=2 / li.d a0,2 即崩溃路径 | 作废：该 RETURN 未执行 |
+| §42 | leave 段与上游一致 → 共享语义 | 论据作废：未执行到 leave 段 |
+| §43 | 四格判读 | 作废：都假设进了 leave/helper |
+| §41/44 | 内联 leave 提前写 EG | 作废 |
+| §38.1 | ENTER 来自 trace handler 返回 1 | 保留（P1 实测） |
+| §25–§35 | exit → deopt 重入 → internal 帧分派 | 保留，§45 确认主路径 |
+
+### 8.3 下一阶段唯一线索（§46.3）
+
+崩溃回到"trace 在 MUL 处 exit"，关键在 `0x11c8/0x11d4` 的 `jr $t8` exit stub：
+是 plain exit（返回 ENTER 继续跑下一条 opcode）还是 leave exit（写 EG=prev）？
+若某 stub 同时写 EG 且返回 1，即"出口状态码与副作用不匹配"。
+下次只需读 $t8 目标、反汇编 stub、看写不写 EG 及 $a0 放什么——属新一轮取证，现在不做。
+
+### 8.4 交付物状态
+
+已修 9 处独立保留；callback 崩溃保留完整证据链 + 作废清单，独立未修；
+2B 候选挂起；ovf 线独立调查；§8 upstream-help-request 为 work in progress、不提 issue；
+基线干净、不重建、不应用补丁。下一阶段从本文件接，先读 §8.1 三条方法论。
