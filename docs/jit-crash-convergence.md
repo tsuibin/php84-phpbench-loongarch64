@@ -2815,3 +2815,32 @@ leave 状态码在 trace-record 上下文里被正确消费(停止 trace),但 tr
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
 这是目前最完整的根因链,且证据全部来自可靠事件(ra/a0/计数),不依赖有偏移的 watchpoint PC。
+
+
+## 54. trace 停止 → 编译 → 崩溃（2026-12-04）
+
+用户继续追 trace 停止后的重入。
+
+**zend_jit_trace_execute 的 RETURN stop 路径(+5296 → +776)**:
+- `bltz $a0, +4300` 跳到 stop-code 设置(67/68/3/4 等 ZEND_JIT_TRACE_STOP_*)
+- 跳回 +776 写 stop code 到 trace_buffer,然后函数尾声 ret 返回 stop code 给 hot_root
+- 这是**正常的 trace 记录停止**,不是错误
+
+**jit_debug=221184 显示**:
+```
+TRACE 1 stop (return) → TRACE 1 compiled
+TRACE 2 stop (return) → TRACE 2 compiled
+→ 崩溃
+```
+最后 2 次 trace recording 的 RETURN stop **触发了 TRACE 2 编译**,编译后崩溃。
+
+**结合 §53(最后 2 次 leave 的 ra=zend_jit_trace_execute+992)**:
+完整序列 = 最后 2 次 callback 在 trace recording 中遇 RETURN → 模拟 leave 返回 -1 被记录器消费
+→ stop(return) → **编译 TRACE 2(side trace)** → 编译完成后 VM 重入执行 → 此时状态错乱
+(EG=internal 帧 opline=0)被当 user 帧分派 → 崩溃。
+
+**归属**:JIT trace 编译完成后重入执行的状态恢复问题——side trace 编译成功的路径上,
+VM 的执行上下文没有被正确重建。不是状态码生成问题(已全部验证正确),是**编译后重入**
+的问题。仍未定位具体是哪一步丢失了上下文。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
