@@ -2735,3 +2735,45 @@ handler 返回的两条路径"——gdb 在此环境的 PC 报告偏移和 inlin
 **停止**:已到取证极限(方法本身受 gdb/LoongArch watchpoint 报告偏移限制)。
 按 §44 方法论,不再基于不可靠坐标下结论。§8 维持 work in progress,不提 issue。
 不修复、不重建。源码干净 bit 5/5。
+
+
+## 52. 纯事件计数对比（不依赖 PC 坐标，2026-12-04）
+
+§51 确认 gdb watchpoint 的 PC 报告偏 1 条,但**事件本身(new value / a0 / 断点命中)是可靠的**。
+换一个不依赖坐标的手段:在同一轮同时记录四类事件,看崩溃前哪一类缺失。
+- W: EG 被写成 internal(new value 可靠)
+- LR: leave ret 的 a0(0x12048e0dc 断点,值可靠)
+- NEG: +80 处 a0=-1
+- EPI: +144 函数尾声
+
+
+### 52.1 计数对比结果（可靠，只用计数不用坐标）
+
+同一轮四类事件计数:
+```
+LR(leave ret a0=-1) = 128
+NEG(+80 a0=-1)      = 127
+EPI(函数尾声)        = 127
+Wint(EG→internal)   = 171
+```
+
+最后序列:
+```
+... Wint → LR a0=-1 → NEG → EPI      ← 正常轮(127 次完整配对)
+... Wint → Wint → LR a0=-1 → NEG → EPI
+... Wint → LR a0=-1                   ← ★ 最后:有 leave 的 -1,但没有 NEG、没有 EPI → 崩溃
+```
+
+**确定事实**:第 128 次 leave 正确返回 a0=-1、EG=internal,但这次 -1 **没有到达 +80 的 NEG 断点**,
+也没触发 EPI 函数尾声。即 **leave 的返回状态码 -1 没有被它应该进入的那个 execute_ex 消费**——
+它被返回到了错误的层/被吞掉。这就是崩溃的根因机制:
+
+closure leave 完成后返回 -1(ZEND_VM_RETURN,应让当前 execute_ex 退出),
+但这个 -1 没到达 execute_ex 的 dispatch(+80),VM 于是继续在 internal 帧上分派 → opline=0 崩溃。
+
+**为什么 -1 没到达**(未定位):可能 leave ret 的目标层不对(返回到了外层 zend_call_function
+而非内层 execute_ex),或返回路径被某条 JIT exit 截断。gdb 对最后那次 LR 的坐标观测不可靠
+(ignore 后命中已在崩溃后),但计数对比本身是硬证据。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+这是目前最接近根因的可靠证据:**leave 的 -1 未被正确层的 execute_ex 消费**。
