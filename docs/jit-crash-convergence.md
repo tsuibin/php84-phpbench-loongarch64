@@ -2777,3 +2777,41 @@ closure leave 完成后返回 -1(ZEND_VM_RETURN,应让当前 execute_ex 退出),
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
 这是目前最接近根因的可靠证据:**leave 的 -1 未被正确层的 execute_ex 消费**。
+
+
+## 53. 决定性：-1 被 zend_jit_trace_execute 消费（2026-12-04）
+
+用户继续追"为什么 -1 没到达"。用可靠手段:在 leave ret(0x12048e0dc)记录每次的**返回地址 ra**(寄存器值可靠)。
+
+**ra 分布(128 次 leave ret)**:
+```
+126 次 ra=0x120463ea0 (execute_ex+80)   ← 正常,leave 由 VM dispatch 调用
+  2 次 ra=0x7ffff713e6c0 (zend_jit_trace_execute+992)  ← 异常,最后 2 次!
+```
+
+**这 2 次异常 ra 就是最后 2 次 leave**(日志第 130、131 行)。
+
+**zend_jit_trace_execute+992 对 a0=-1 的处理(反汇编)**:
+```
+0x...e6bc: jirl $ra, $t0, 0          ; 调用 handler(leave helper)
+0x...e6c0: beqz $a0, +304            ; a0==0(CONTINUE) → 继续记录 trace
+0x...e6c4: bltz $a0, +4300           ; a0<0(RETURN=-1) → 跳 +5296(trace 停止处理)
+           ; a0>0 → 继续(重载 execute_data)
+```
+
+**根因机制(完整)**:
+1. 前 126 次 callback:leave helper 由 execute_ex dispatch 调用,返回 -1 → execute_ex+84 blez → EPILOGUE 退出(正常)
+2. **最后 2 次 callback:closure 代码正在被 zend_jit_trace_execute 追踪记录**(JIT 在重新编译/记录 trace)
+3. 追踪时遇到 RETURN,trace 记录器**模拟调用** leave helper → 返回 -1
+4. **-1 被 trace 记录器的 bltz 分支消费(跳 +5296 停止 trace),没有传给 execute_ex**
+5. trace 停止后,VM 重新执行 closure,但此时状态错乱:EG=internal 帧(opline=0)被当作 user 帧分派 → 崩溃
+
+**这解答了 §52 的计数矛盾**:LR=128(a0=-1 都正确返回),但 NEG=127/EPI=127——
+因为最后 1 次(或 2 次中的最后 1 次)-1 被 trace 记录器吃掉,没到 execute_ex。
+
+**归属判断**:这是 JIT trace 记录器与 VM 执行层之间的状态码传递问题——
+leave 状态码在 trace-record 上下文里被正确消费(停止 trace),但 trace 停止后的
+重入路径没有正确恢复执行上下文。不是"共享 VM 语义假设",也不是简单的后端常量 bug。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+这是目前最完整的根因链,且证据全部来自可靠事件(ra/a0/计数),不依赖有偏移的 watchpoint PC。
