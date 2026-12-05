@@ -2678,3 +2678,31 @@ exit stub 0x660 是通用 register-save stub(保存 FPR/GPR),后续调用 C deop
 未在本次取数中完整跟踪(反汇编只覆盖 70 条保存指令)。
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+
+
+## 50. -1 处理路径验证 + 一个矛盾（2026-12-04）
+
+用户"继续收敛",追"VM 收到 -1 后为什么没退出"。
+
+**验证:每次 -1 都正确退出**:
+- 断点 +80(a0=-1):NEG=127 次
+- 断点 +144(函数尾声):EPILOGUE=127 次
+- **配对 1:1** —— 每次 a0=-1 都走函数尾声退出。**§49 的"VM 收到 -1 没退出"推断作废**。
+
+**leave 返回码验证**:
+- 断点 leave ret(0x12048e0dc):128 次,**全部 a0=-1**,EG=internal
+- 即每次 zend_leave_helper_SPEC 都正确返回 -1 并恢复 EG=internal
+
+**RELOAD(a0=1,+88)共 8 次**:都发生在新 callback 的 execute_ex(Cn) 内(exit stub 返回 ENTER),
+前 7 次 EG=Cn(正常),第 8 次 EG=internal(崩溃)。
+
+**矛盾(未解)**:
+- egtrace:第 910 次 EG 写入(0x12048e604=zend_leave_helper_SPEC+1652)后,a0=1(RELOAD)崩溃
+- lvstatus:128 次 leave ret(0x12048e0dc)全部 a0=-1
+- 两者对不上:EG 写入点 0x12048e604(+1652)和 ret 点 0x12048e0dc(+332)可能不是同一次调用路径
+  ——**0x12048e604 可能是被 inline 到 execute_ex 的 leave 路径**,而 ret 断点是另一个非 inline 路径
+
+**当前最可能**:崩溃的 EG 写入来自 inline leave(execute_ex 内),它没有走 0x12048e0dc 的 ret,
+所以 a0 没被设成 -1,保持了 EXIT stub 的 ENTER(1)。这需要下一步验证 inline leave 的返回路径。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
