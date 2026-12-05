@@ -2998,3 +2998,34 @@ Cn(0x...4120)->prev = 0x...40b0   ← internal 帧
 -1 应退出 execute_ex(Cn),但 ENTER 让它 reload prev → internal 帧 → opline=0 崩。
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+
+
+## 61. 架构层基础发现：CALL 模式 vs HYBRID 模式（2026-12-04）
+
+用户继续。换静态架构分析(不依赖任何 gdb 取证)。
+
+**编译配置事实**:
+- `HAVE_GCC_GLOBAL_REGS` 未定义(main/php_config.h:714)
+- → `ZEND_VM_KIND = ZEND_VM_KIND_CALL`(zend_vm_opcodes.h:31-35)
+- 主流 x86/aarch64 通常定义 HAVE_GCC_GLOBAL_REGS → HYBRID 模式
+
+**两种模式的帧切换语义完全不同**:
+- HYBRID:opcode handler 是 void,`ZEND_VM_LEAVE()/ENTER()` 用计算 goto **直接切换帧**,不返回状态码
+- CALL:opcode handler 返回 int 状态码(0=CONTINUE/1=ENTER/2=LEAVE/-1=RETURN),
+  execute_ex 收到后**从 EG(current_execute_data) 重载 ex**(就是 +88 那条)
+
+**关键关联**:我追了几十轮的 "+88 从 EG 重载 ex 导致 internal 帧被当 user 帧分派"
+正是 **CALL 模式特有的帧切换机制**。在 HYBRID 模式下这条路径根本不存在。
+
+**zend_jit_ir.c 有 53 处 GCC_GLOBAL_REGS 条件分支** —— CALL 模式是上游支持的路径
+(x86 在无 global regs 时也走 CALL),所以不是"移植不支持 CALL 模式"。
+但 callback 返回的 user function + JIT trace + CALL 模式这个组合,可能是上游 CALL 模式
+未被充分覆盖的场景,LoongArch 是少数实际跑它的平台。
+
+**对根因理解的影响**:
+- 之前追的"状态码错位"(-1 vs ENTER)本质是 CALL 模式的帧切换语义问题
+- §60 的"leave 的 RETURN(-1) 与 ENTER(1) 错位,导致 +88 reload 错误帧"是 CALL 模式特有表现
+- 上游主流 HYBRID 平台看不到这个问题,因为它们的帧切换是计算 goto,不经过状态码+EG 重载
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+这是架构层的基础发现,比之前所有动态推断都更可靠(纯编译配置+源码结构)。
