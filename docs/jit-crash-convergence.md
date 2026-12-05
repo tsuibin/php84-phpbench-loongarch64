@@ -2893,3 +2893,34 @@ ir_patch(from=0x1084→to=0x12f0)改的是父 trace 代码里"加载 exit 地址
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
 已连续多轮取证,按停止规则本轮收束。
+
+
+## 57. 冻结全局状态：崩溃不在 trace recording（2026-12-04）
+
+用户继续。换不依赖断点的可靠手段:直接读 core dump 里的全局状态(崩溃瞬间冻结,
+不是寄存器残留,不受 gdb watchpoint 坐标偏移影响)。
+
+**core 实测(jit_globals, offset 168=tracing, 184=current_frame)**:
+```
+JIT_G(tracing)     = false
+JIT_G(current_frame) = NULL
+opt_level = 4, hot_func = 127
+backtrace: execute_ex+72 ← zend_call_function:1026 ← zif_array_map
+```
+
+**结论**:崩溃时 **trace recording 已结束**(tracing=false, current_frame=NULL)。
+这否证了 §53–§55"崩溃时还在 trace 记录/编译上下文"的推断链——那些推断基于
+"最后 2 次 leave 的 ra=zend_jit_trace_execute+992",但那是**之前的** trace recording
+事件(编译 side trace 时),不是崩溃瞬间的状态。
+
+**回到最硬的事实(不依赖任何推断)**:
+- 崩溃时 execute_ex 的 ex=internal call 帧(array_map),opline=0 → +72 解引用 NULL
+- 该 execute_ex 由 zend_call_function:1026 调用
+- tracing=false, 纯 VM 执行上下文
+
+**当前可靠状态**:callback 返回后,VM 在 internal call 帧上继续 user opcode 分派 → 崩溃。
+至于"为什么 VM 会在 internal 帧上继续"(状态码/帧恢复哪一步错),前面多轮推断均被推翻,
+只剩这个冻结事实是确定的。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+多轮取证反复证明推断易错;本节的 core 全局状态是最可靠的一手证据。
