@@ -2586,3 +2586,34 @@ MUL 处就 exit 了,根本没进 leave helper。崩溃是**多次 deopt 重入�
   `phpbench-full-comparison-report.md`、`upstream-help-request.md`（§8 为 work in progress）
 - **不修复、不重建、不提 issue**；callback 崩溃保留为独立未修项，证据链与作废清单完整
 - 下一阶段从 `jit-status-summary.md` 接，先读 §44 三条方法论
+
+
+## 47. 新一轮取证：exit stub 主动设 a0=1（按 §46.3 线索）
+
+用户"继续收敛",按 §46.3 唯一线索查 exit stub。这次严格遵循 §44 方法论:先逐点确认 PC 经过。
+
+**逐点跟踪(逐个 hbreak,断完即删)**:
+```
+E1 @0x7fffe00011d4: a0=4(MUL残留), t8=0x7fffe0001084(exit group 表)
+E2 @0x7fffe0001100: a0=4, ra=0x7fffe0001088(exit index=1)
+E3 @execute_ex+80:  a0=1, EG=Cn, s0=Cn
+```
+
+**exit stub 结构**:
+- 0x1084 起是 exit group 跳板表(一串 `bl 0x1100`),每个 bl 下一条地址不同 → ra 不同
+- 0x1100 dispatcher: `sub.d t8,ra,t8; srli.d t8,t8,2` 算 exit index → `jr s7` 跳真正 exit stub handler
+- **a0 从 4(MUL 残留)变成 1(ENTER) 发生在 exit stub handler 内**——即 exit stub **主动把状态码设为 ENTER**
+
+**这解答了 §46.3 的问题**:该 exit stub 是 **plain exit**(返回 ENTER 让 VM 跑下一条 opcode),
+不写 EG。EG=Cn 时正常(本次 E3 实证);**崩溃是多次 exit/deopt 重入后,某次 EG=internal 帧时,
+exit stub 仍返回 ENTER(1)→ execute_ex+88 从 EG 重载 internal 帧 → opline=0 崩溃**。
+
+**与用户判读表的关系**:用户假设"若某 stub 同时写 EG 且返回 1 = 出口状态码与副作用不匹配"。
+实测是:stub **只返回 1、不写 EG**;EG 被写 internal 是别处(leave helper 或 deopt 恢复)。
+所以是"ENTER 状态码 + 错误的 EG 状态"组合,不是 stub 本身副作用错。
+
+**落点方向(假设性)**:问题在"deopt 重入后 EG 指向 internal 帧时,exit stub 返回的 ENTER 仍被
+execute_ex 当作继续 user loop 的信号"。需要确认是哪次重入把 EG 设成了 internal 帧——
+这与 §25-§38 的 8 次 exit→deopt 重入现象一致,但具体哪次改写 EG 仍未定位。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
