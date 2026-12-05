@@ -2485,3 +2485,45 @@ JIT dispatch 时 closure 帧 `type_info = 0x2420000`，
 
 **下一步若继续**：需换观测手段（如 CET/单步从 execute_ex+76 逐条跟踪崩溃前最后一次
 dispatch 的实际 handler），或接受当前定性停在此处。不修复、不重建、不提 issue。
+
+
+## 45. 观测A 成功逐点跟踪 — 地址不是 ASLR，是 trace 在 MUL 处 exit
+
+用户纠正:JIT 断点不命中可能是 ASLR 基址变化。**实测否证**:本轮 dispatch 日志最后一条
+`t0=0x7fffe0001130`,与之前几轮**完全相同**——JIT buffer 基址稳定(非 ASLR)。
+真正原因:用"逐个 hbreak + 每次断完删除"的方式成功跟踪到 0x1130 trace 的实际路径:
+
+```
+P1 @0x1184: a0=1(s0=Cn)          ← counter helper 返回值 ENTER
+P2 @0x1194: a0=4, s6=0            ← type check(IS_LONG=4)通过,beqz跳0x11a8
+P3 @0x11a8: a0=4                  ← 进入 MUL_OV 计算
+-- hbreak 0x1204(TOP检查) 未命中,直接崩溃 --
+```
+
+反汇编 0x11a8-0x1204 找到原因:
+```
+0x11a8: ld.d a0,$s0,80          ; 取 $x
+0x11ac-11bc: MUL_OV 计算 $x*2, s7 = overflow flag
+0x11c4: bnez $s7, 0x11d8         ; 溢出→继续, 不溢出→下一条
+0x11c8: lu12i.w $t8,...0x84
+0x11d4: jr $t8                   ; ★ 不溢出时跳 exit stub(0x...84)
+0x11d8: ... (REALLOC/leave)
+0x1204: ld.d a0,$s0,40           ; TOP 检查 (未执行!)
+```
+
+**关键**:closure `fn($x)=>$x*2` 对 `$x∈[1,2,3]` **不溢出** → s7=0 → 0x11c4 bnez 不跳
+→ 0x11c8/11d4 `jr $t8` **跳 exit stub,trace 提前退出**,**根本没执行 0x1204 的 TOP 检查**。
+这正是 0x1210/0x2bc hbreak 从不命中的原因——不是 ASLR,是这段 TOP 检查代码在这条路径上没走。
+
+**对前几轮的影响**:
+- §39/§42/§43 基于"0x1130 trace 的 TOP 检查/内联 leave"的分析**对象部分错误**——
+  崩溃轮这条 trace 在 MUL overflow 检查处就 exit 了,没走内联 leave/TOP 检查
+- 真正崩溃路径:0x1130 trace exit(0x11d4)→ deopt 回 VM → 重入 → internal 帧分派 → 崩
+- 这与 §25-§38 的"8 次 TRACE exit→deopt 重入"现象一致
+
+**用户判读表的含义**:四格都基于"进了 halt guard/helper"的观测——但这条 trace 在
+MUL 处就 exit 了,根本没进 leave helper。崩溃是**多次 deopt 重入后**的某次,
+不是这一条 trace 的 leave 路径。**对象又选错了**。
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 保持 work in progress。
+方法论教训:JIT 调试必须先逐点确认"实际执行路径",静态反汇编的一段代码不等于运行时走它。
