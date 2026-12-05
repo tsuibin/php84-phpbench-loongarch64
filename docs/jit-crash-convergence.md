@@ -2617,3 +2617,33 @@ execute_ex 当作继续 user loop 的信号"。需要确认是哪次重入把 EG
 这与 §25-§38 的 8 次 exit→deopt 重入现象一致,但具体哪次改写 EG 仍未定位。
 
 **状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+
+
+## 48. 追 EG 改写：最后一次 dispatch 的精确序列（2026-12-04）
+
+用户"继续",追"哪次重入把 EG 设成 internal"。全程 watchpoint(写入时求值)+ +80 记录,
+915 条事件,崩溃前最后序列:
+```
+898 W DO_ICALL+88 new=internal
+899 W init+252 new=Cn
+900 W leave+1652 new=internal   ← init 后立刻 leave(无 P a0=0)
+901 P a0=-1 EG=internal         ← leave 返回 -1(正常退出)
+902 W init+252 new=Cn           ← 下一次 callback
+903-909 P a0=1 EG=Cn ×7         ← 7 次 ENTER(exit stub 接续,同一次 execute_ex(Cn))
+910 W leave+1652 new=internal   ← ★ leave 写 EG=internal
+911 P a0=1 EG=internal          ← 崩溃
+```
+
+**对比正常轮(860-889)**:`leave(EG=internal) → P a0=-1 → init(EG=Cn) → P a0=0 → ...`
+——每次 leave 后紧跟 a0=-1(函数尾声退出),然后新 callback 的 init 恢复 EG=Cn。
+
+**异常本质(精确定位)**:
+- 第 903-909 的 7 次 a0=1 是**同一次 execute_ex(Cn) 调用内**的 7 次 exit stub ENTER
+  (逐 opcode 接续,EG 一直=Cn)
+- 第 910 次 leave 写 EG=internal,但**这次 leave 后没有 a0=-1 退出**,
+  第 911 次 +80 收到的是 a0=1(仍是 exit stub 的 ENTER)
+- 即:**leave 的 EG 改写与 exit stub 的 ENTER 状态码来自不同的 handler 返回**,
+  两者错位组合 → execute_ex 用 ENTER 从 EG=internal 重载 → opline=0 崩溃
+
+**状态**:不修复、不重建。源码干净 bit 5/5。§8 维持 work in progress。
+这是"哪次重入改写 EG"的答案:第 910 次(leave+1652),但它与状态码错位。
